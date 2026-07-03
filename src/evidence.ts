@@ -104,9 +104,38 @@ export type EvidenceEvent =
 	| ServerListeningEvidence
 	| FileEditEvidence;
 
-/** True when the given absolute file path was written/removed by this edit. */
+function comparableFilePath(filePath: string): string {
+	return path.normalize(filePath).replace(/\\/g, '/');
+}
+
+function relativePathWithRootBasename(file: EditReceipt['files'][number]): string {
+	const editedRelativePath = comparableFilePath(file.file).replace(/^\/+/, '');
+	const editedAbsolutePath = comparableFilePath(file.absolutePath);
+	const relativeSuffix = `/${editedRelativePath}`;
+	if (!editedAbsolutePath.endsWith(relativeSuffix)) {
+		return editedRelativePath;
+	}
+	const rootPath = editedAbsolutePath.slice(0, -relativeSuffix.length);
+	const rootName = rootPath.split('/').filter(Boolean).at(-1);
+	return rootName === undefined ? editedRelativePath : `${rootName}/${editedRelativePath}`;
+}
+
+/** True when the given Vite file path was written/removed by this edit. */
 export function editTouchesFile(edit: EditReceipt, absolutePath: string): boolean {
-	return edit.files.some((file) => file.absolutePath === absolutePath);
+	const candidate = comparableFilePath(absolutePath);
+	return edit.files.some((file) => {
+		const editedAbsolutePath = comparableFilePath(file.absolutePath);
+		if (candidate === editedAbsolutePath) {
+			return true;
+		}
+		const editedRelativePath = comparableFilePath(file.file).replace(/^\/+/, '');
+		const editedRootRelativePath = relativePathWithRootBasename(file);
+		return (
+			candidate === editedRelativePath ||
+			candidate === editedRootRelativePath ||
+			candidate.endsWith(`/${editedRootRelativePath}`)
+		);
+	});
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
