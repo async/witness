@@ -46,6 +46,11 @@ const TEXT_ARTIFACT_EXTENSIONS = ['.js', '.mjs', '.cjs', '.html', '.json', '.css
  * (Playwright and Puppeteer network-idle).
  */
 const QUIET_WINDOW_MS = 500;
+const CLEAN_PAGE_OUTCOME: PageOutcomeExpectation = {
+	navigations: 0,
+	consoleErrors: 0,
+	failedRequests: 0,
+};
 
 /** Normalizes a `string | string[]` expectation field to an array. */
 function toFragmentList(value: string | string[] | undefined): string[] {
@@ -553,6 +558,29 @@ export function createExpectApi(options: {
 					`expected an element matching '${selector}' to exist in the DOM, but none appeared`,
 			});
 		},
+		count: async (page, selector, expected, waitOptions?: ExpectWaitOptions): Promise<void> => {
+			const driver = getPageDriver(page, 'expect.page.count');
+			if (!Number.isSafeInteger(expected) || expected < 0) {
+				failAssertion(
+					'page.count',
+					driver.record.environment,
+					null,
+					`expect.page.count expected count must be a non-negative integer, got ${JSON.stringify(expected)}`,
+				);
+			}
+			const countExpression = `document.querySelectorAll(${JSON.stringify(selector)}).length`;
+			await expectPageCondition({
+				assertion: 'page.count',
+				page,
+				condition: `${countExpression} === ${expected}`,
+				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				describeFailure: async () => {
+					const actual = await readPageState(page, countExpression);
+					const observed = typeof actual === 'number' ? actual : 'unknown';
+					return `expected '${selector}' to match exactly ${expected} element(s), observed ${observed}`;
+				},
+			});
+		},
 		visible: async (page, selector, waitOptions?: ExpectWaitOptions): Promise<void> => {
 			const element = selectorExpression(selector);
 			await expectPageCondition({
@@ -705,6 +733,56 @@ export function createExpectApi(options: {
 				);
 			}
 			passAssertion('page.outcome', driver.record.environment, null, expectation);
+		},
+		clean: async (page): Promise<void> => {
+			const driver = getPageDriver(page, 'expect.page.clean');
+			const mismatches: string[] = [];
+			const observed: Record<string, unknown> = {};
+
+			const navigations = driver.record.navigations;
+			observed.navigations = navigations.map((navigation) => navigation.url);
+			if (navigations.length !== 0) {
+				const urls = navigations.map((navigation) => navigation.url).join(', ');
+				mismatches.push(
+					`navigations: expected 0, observed ${navigations.length}${urls === '' ? '' : ` (${urls})`}`,
+				);
+			}
+
+			const consoleErrors = driver.record.consoleMessages
+				.filter((message) => message.level === 'error')
+				.map((message) => message.text);
+			const pageErrors = driver.record.pageErrors.map((error) => error.message);
+			const problems = [...consoleErrors, ...pageErrors];
+			observed.consoleErrors = problems;
+			if (problems.length !== 0) {
+				const shown = problems.slice(0, 5).join('; ');
+				mismatches.push(
+					`consoleErrors: expected 0, observed ${problems.length}${shown === '' ? '' : ` (${shown})`}`,
+				);
+			}
+
+			const failures = driver.record.failedRequests;
+			observed.failedRequests = failures.map(
+				(failure) =>
+					`${failure.method} ${failure.url} (${failure.reason ?? 'unknown reason'})`,
+			);
+			if (failures.length !== 0) {
+				const shown = (observed.failedRequests as string[]).slice(0, 5).join('; ');
+				mismatches.push(
+					`failedRequests: expected 0, observed ${failures.length}${shown === '' ? '' : ` (${shown})`}`,
+				);
+			}
+
+			if (mismatches.length > 0) {
+				failAssertion(
+					'page.clean',
+					driver.record.environment,
+					null,
+					`the recorded evidence for page ${page.url} was not clean:\n  - ${mismatches.join('\n  - ')}`,
+					{ expected: CLEAN_PAGE_OUTCOME, observed },
+				);
+			}
+			passAssertion('page.clean', driver.record.environment, null, CLEAN_PAGE_OUTCOME);
 		},
 	};
 

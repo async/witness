@@ -9,6 +9,53 @@ import type {
 	ViteUpdateEvidence,
 } from './types.ts';
 
+export const WITNESS_VITE_HMR_EVENT = 'witness:vite-hmr';
+
+const VITE_HMR_EVENT_CLIENT_ID = 'virtual:async-witness-vite-hmr-events';
+const RESOLVED_VITE_HMR_EVENT_CLIENT_ID = `\0${VITE_HMR_EVENT_CLIENT_ID}`;
+const VITE_HMR_EVENT_CLIENT_PATH = `/@id/${VITE_HMR_EVENT_CLIENT_ID}`;
+const VITE_HMR_EVENTS = [
+	'vite:beforeUpdate',
+	'vite:afterUpdate',
+	'vite:beforeFullReload',
+	'vite:beforePrune',
+	'vite:invalidate',
+	'vite:error',
+	'vite:ws:disconnect',
+	'vite:ws:connect',
+] as const;
+
+const VITE_HMR_EVENT_CLIENT_SOURCE = `
+const eventNames = ${JSON.stringify(VITE_HMR_EVENTS)};
+let sequence = 0;
+
+if (import.meta.hot && typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
+	for (const eventName of eventNames) {
+		import.meta.hot.on(eventName, (payload) => {
+			sequence += 1;
+			document.dispatchEvent(
+				new CustomEvent(${JSON.stringify(WITNESS_VITE_HMR_EVENT)}, {
+					detail: {
+						event: eventName,
+						sequence,
+						at: new Date().toISOString(),
+						payload: toJsonSafe(payload),
+					},
+				}),
+			);
+		});
+	}
+}
+
+function toJsonSafe(value) {
+	try {
+		return JSON.parse(JSON.stringify(value ?? null));
+	} catch {
+		return String(value);
+	}
+}
+`;
+
 export type HotPayloadEvidence = {
 	kind: 'hot-payload';
 	/** 'channel' = observed on the environment hot channel; 'ws' = received by the Node WebSocket client. */
@@ -169,8 +216,18 @@ export function payloadFiles(
 		}
 		return [...files];
 	}
-	if (payload.type === 'full-reload' && typeof payload.triggeredBy === 'string') {
-		return [payload.triggeredBy];
+	if (payload.type === 'full-reload') {
+		const files = new Set<string>();
+		if (typeof payload.triggeredBy === 'string') {
+			files.add(payload.triggeredBy);
+		}
+		if (typeof payload.path === 'string') {
+			const file = urlPathToFile(root, payload.path);
+			if (file !== null) {
+				files.add(file);
+			}
+		}
+		return [...files];
 	}
 	return [];
 }
@@ -217,8 +274,29 @@ export function createEvidencePlugin(store: EvidenceStore, fallbackRoot: string)
 
 	return {
 		name: 'async-witness:evidence',
+		resolveId(id) {
+			if (id === VITE_HMR_EVENT_CLIENT_ID) {
+				return RESOLVED_VITE_HMR_EVENT_CLIENT_ID;
+			}
+			return null;
+		},
+		load(id) {
+			if (id === RESOLVED_VITE_HMR_EVENT_CLIENT_ID) {
+				return VITE_HMR_EVENT_CLIENT_SOURCE;
+			}
+			return null;
+		},
 		configResolved(config) {
 			resolvedRoot = config.root;
+		},
+		transformIndexHtml() {
+			return [
+				{
+					tag: 'script',
+					attrs: { type: 'module', src: VITE_HMR_EVENT_CLIENT_PATH },
+					injectTo: 'head-prepend',
+				},
+			];
 		},
 		configureServer(server) {
 			configureCount += 1;

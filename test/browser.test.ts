@@ -384,6 +384,175 @@ describe.skipIf(!availability.available)('witness browser evidence', () => {
 	);
 
 	test(
+		'selector count assertions prove exact DOM cardinality',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'selector count assertions prove exact DOM cardinality',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const assertions = receipt.boxes[0]!.assertions.filter(
+				(entry) => entry.name === 'page.count',
+			);
+			expect(assertions).toHaveLength(3);
+			expect(assertions.every((entry) => entry.status === 'passed')).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'selector count mismatch reports the observed count',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(root, 'selector count fails when too many nodes match');
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status).toBe('failed');
+			const message = result.boxes[0]?.error?.message ?? '';
+			expect(message).toContain('#message, #counter');
+			expect(message).toContain('exactly 1');
+			expect(message).toContain('observed 2');
+
+			const receipt = await readReceipt(result.receiptPath);
+			expect(
+				receipt.boxes[0]!.assertions.some(
+					(entry) => entry.name === 'page.count' && entry.status === 'failed',
+				),
+			).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'page clean shortcut proves no reloads console errors or failed requests',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'page clean shortcut proves healthy browser evidence',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			expect(
+				receipt.boxes[0]!.assertions.some(
+					(entry) => entry.name === 'page.clean' && entry.status === 'passed',
+				),
+			).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'page clean shortcut reports noisy browser evidence',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'page clean shortcut fails on noisy page evidence',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status).toBe('failed');
+			const message = result.boxes[0]?.error?.message ?? '';
+			expect(message).toContain('consoleErrors');
+			expect(message).toContain('failedRequests');
+
+			const receipt = await readReceipt(result.receiptPath);
+			expect(
+				receipt.boxes[0]!.assertions.some(
+					(entry) => entry.name === 'page.clean' && entry.status === 'failed',
+				),
+			).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'browser vite hmr lifecycle events become page evidence',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'browser vite hmr lifecycle events become page evidence',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const events = receipt.boxes[0]!.pages[0]!.trackedEvents['witness:vite-hmr']!;
+			expect(events.length).toBeGreaterThanOrEqual(2);
+			expect(
+				events.some((event) =>
+					JSON.stringify(event.detail).includes('"event":"vite:beforeUpdate"'),
+				),
+			).toBe(true);
+			expect(
+				events.some((event) =>
+					JSON.stringify(event.detail).includes('"event":"vite:afterUpdate"'),
+				),
+			).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'browser csr hmr preserves parent state through child removal',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'browser csr hmr preserves parent state through child removal',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const assertionNames = receipt.boxes[0]!.assertions.map((entry) => entry.name);
+			expect(assertionNames).toEqual(
+				expect.arrayContaining(['edit', 'page.count', 'page.clean', 'page.outcome']),
+			);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'browser ssr hmr preserves parent state through child removal',
+		async () => {
+			const root = await createFixtureProject('ssr-browser');
+			const boxes = await selectBoxes(
+				root,
+				'browser ssr hmr preserves parent state through child removal',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const assertionNames = receipt.boxes[0]!.assertions.map((entry) => entry.name);
+			expect(assertionNames).toEqual(
+				expect.arrayContaining([
+					'response.matches',
+					'edit',
+					'page.count',
+					'page.clean',
+					'page.outcome',
+				]),
+			);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
 		'bodyText notContains and failedRequests: 0 are falsifiable',
 		async () => {
 			const root = await createFixtureProject();

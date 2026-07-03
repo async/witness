@@ -380,6 +380,13 @@ export type PageExpectApi = {
 	): Promise<void>;
 	/** Waits until the selector matches an element in the DOM. */
 	exists(page: PageHandle, selector: string, options?: ExpectWaitOptions): Promise<void>;
+	/** Waits until the selector matches exactly the expected number of elements. */
+	count(
+		page: PageHandle,
+		selector: string,
+		expected: number,
+		options?: ExpectWaitOptions,
+	): Promise<void>;
 	/** Waits until the selector matches a visible element. */
 	visible(page: PageHandle, selector: string, options?: ExpectWaitOptions): Promise<void>;
 	/** Waits until every given computed style property matches. */
@@ -400,6 +407,11 @@ export type PageExpectApi = {
 		expectation: PageOutcomeExpectation,
 		options?: ExpectWaitOptions,
 	): Promise<void>;
+	/**
+	 * Shortcut for the common healthy-page check: no post-load navigations,
+	 * no console/page errors, and no failed requests.
+	 */
+	clean(page: PageHandle, options?: ExpectWaitOptions): Promise<void>;
 };
 
 /** What `expect.response.matches` checks against an environment response. */

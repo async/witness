@@ -557,12 +557,14 @@ DOM waits stay fluent — they are genuinely "wait until X" operations:
 ```ts
 await expect.page.text(page, '#message', 'after');
 await expect.page.exists(page, '[data-cart-count]');
+await expect.page.count(page, '.todo-row', 3);
 await expect.page.visible(page, 'dialog');
 await expect.page.computedStyle(page, 'h1', { color: 'rgb(0, 128, 0)' });
 await expect.page.attribute(page, 'p', 'data-hmr', 'witness-attr');
 await expect.page.attribute(page, 'button', 'q-e:click', null); // null = absent
 await expect.page.bodyText(page, { contains: 'after' });
 await expect.page.bodyText(page, { notContains: 'before' });
+await expect.page.clean(page); // no reloads, console/page errors, or failed requests
 ```
 
 Negation is always an option value (`null`, `notContains`), never a method
@@ -580,6 +582,36 @@ await expect.page.outcome(page, {
 	failedRequests: 0,
 	events: { qHmr: { atLeast: 1 } },
 });
+```
+
+Witness also injects a Vite-transformed browser helper for dev pages. Track
+`witness:vite-hmr` to assert browser-side Vite lifecycle events such as
+`vite:beforeUpdate`, `vite:afterUpdate`, and `vite:beforeFullReload`:
+
+```ts
+await page.trackEvents('witness:vite-hmr');
+// ... edit ...
+await expect.page.outcome(page, {
+	events: {
+		'witness:vite-hmr': { atLeast: 1, detailIncludes: '"event":"vite:beforeUpdate"' },
+	},
+});
+```
+
+For HMR state-continuity bugs, put the page in non-default state first, edit the
+child module, and assert exact counts plus a restored live handler. For SSR,
+also assert the server-rendered response before visiting the page:
+
+```ts
+const response = await environment.client.fetch('/');
+await expect.response.matches(response, { contains: 'data-ssr-rendered="true"' });
+await page.click('[data-play-toggle]');
+await expect.page.attribute(page, '[data-player-root]', 'data-playing', 'true');
+// ... remove and restore the child button ...
+await expect.page.count(page, '[data-play-toggle]', 1);
+await page.click('[data-play-toggle]');
+await expect.page.attribute(page, '[data-player-root]', 'data-playing', 'false');
+await expect.page.clean(page);
 ```
 
 Build and artifact assertions:

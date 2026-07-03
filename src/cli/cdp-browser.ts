@@ -6,7 +6,6 @@
  * (`browser-launch.ts`) provides, so this module is runtime-agnostic.
  */
 import type {
-	BrowserNetworkConditions,
 	BrowserNetworkRequest,
 	WitnessBrowserPage,
 	WitnessBrowserSession,
@@ -568,21 +567,23 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 		onNetworkRequest: (listener) => {
 			networkRequestListeners.add(listener);
 		},
-		emulateNetwork: (conditions) =>
-			pageConnection.send('Network.emulateNetworkConditions', {
+		emulateNetwork: async (conditions) => {
+			await pageConnection.send('Network.emulateNetworkConditions', {
 				offline: conditions.offline ?? false,
 				latency: conditions.latencyMs,
 				downloadThroughput: conditions.downloadThroughputBytesPerSecond,
 				uploadThroughput: conditions.uploadThroughputBytesPerSecond,
 				...(conditions.connectionType ? { connectionType: conditions.connectionType } : {}),
-			}) as Promise<void>,
-		clearNetworkEmulation: () =>
-			pageConnection.send('Network.emulateNetworkConditions', {
+			});
+		},
+		clearNetworkEmulation: async () => {
+			await pageConnection.send('Network.emulateNetworkConditions', {
 				offline: false,
 				latency: 0,
 				downloadThroughput: -1,
 				uploadThroughput: -1,
-			}) as Promise<void>,
+			});
+		},
 		onNavigated: (listener) => {
 			pageConnection.on('Page.frameNavigated', (params) => {
 				const frame = params.frame as { parentId?: string; url?: string } | undefined;

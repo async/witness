@@ -27,6 +27,45 @@ export default box(
 	},
 );
 
+export const SelectorCounts = box(
+	{ name: 'selector count assertions prove exact DOM cardinality', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		await expect.page.count(page, '#counter', 1);
+		await expect.page.count(page, '[data-missing-node]', 0);
+		await expect.page.count(page, '#message, #counter', 2);
+	},
+);
+
+export const CountMismatchFails = box(
+	{ name: 'selector count fails when too many nodes match', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		await expect.page.count(page, '#message, #counter', 1, { timeoutMs: 1500 });
+	},
+);
+
+export const CleanPage = box(
+	{ name: 'page clean shortcut proves healthy browser evidence', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		await expect.page.clean(page);
+	},
+);
+
+export const CleanPageFails = box(
+	{ name: 'page clean shortcut fails on noisy page evidence', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/?noise=1');
+
+		await expect.page.attribute(page, 'body', 'data-noise-settled', 'true');
+		await expect.page.clean(page, { timeoutMs: 1500 });
+	},
+);
+
 export const StaleTextFails = box(
 	{ name: 'bodyText notContains fails while the text is still present', modes: ['dev'] },
 	async ({ browser, expect }) => {

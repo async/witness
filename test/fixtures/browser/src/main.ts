@@ -1,9 +1,15 @@
 import { message } from './message';
+import { renderPlayer } from './player';
+import type { PlayerState } from './player';
 
-const target = document.querySelector('#message');
-if (target) {
-	target.textContent = message;
+function renderMessage(value: string): void {
+	const target = document.querySelector('#message');
+	if (target) {
+		target.textContent = value;
+	}
 }
+
+renderMessage(message);
 
 // `?events=1` lets a box prove that tracked custom DOM events become receipt
 // evidence: the page dispatches `fixture:ping` on a steady interval so an
@@ -43,6 +49,51 @@ if (counter) {
 		counter.textContent = `clicked ${clicks} times`;
 		counter.removeAttribute('data-idle');
 		counter.setAttribute('data-clicks', String(clicks));
+	});
+}
+
+const playerHost = document.createElement('div');
+playerHost.setAttribute('data-player-host', '');
+document.body.append(playerHost);
+
+const playerState: PlayerState = {
+	isPlaying: false,
+	toggles: 0,
+};
+
+const playerActions = {
+	toggle() {
+		playerState.isPlaying = !playerState.isPlaying;
+		playerState.toggles += 1;
+		renderCurrentPlayer();
+	},
+};
+
+const playerBridge = {
+	renderPlayer,
+	render: renderCurrentPlayer,
+};
+
+function renderCurrentPlayer(): void {
+	playerHost.replaceChildren(playerBridge.renderPlayer(playerState, playerActions));
+}
+
+(globalThis as { __witnessPlayerFixture?: typeof playerBridge }).__witnessPlayerFixture =
+	playerBridge;
+
+renderCurrentPlayer();
+
+if (import.meta.hot) {
+	import.meta.hot.accept('./message', (updated) => {
+		if (updated) {
+			renderMessage(updated.message as string);
+		}
+	});
+	import.meta.hot.accept('./player', (updated) => {
+		if (updated) {
+			playerBridge.renderPlayer = updated.renderPlayer;
+			renderCurrentPlayer();
+		}
 	});
 }
 
