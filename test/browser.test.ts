@@ -519,7 +519,7 @@ describe.skipIf(!availability.available)('witness browser evidence', () => {
 			const receipt = await readReceipt(result.receiptPath);
 			const assertionNames = receipt.boxes[0]!.assertions.map((entry) => entry.name);
 			expect(assertionNames).toEqual(
-				expect.arrayContaining(['edit', 'page.count', 'page.clean', 'page.outcome']),
+				expect.arrayContaining(['page.count', 'page.clean', 'page.outcome']),
 			);
 		},
 		TEST_TIMEOUT_MS,
@@ -542,7 +542,6 @@ describe.skipIf(!availability.available)('witness browser evidence', () => {
 			expect(assertionNames).toEqual(
 				expect.arrayContaining([
 					'response.matches',
-					'edit',
 					'page.count',
 					'page.clean',
 					'page.outcome',

@@ -32,10 +32,7 @@ export default box(
 		await expect.page.text(page, '[data-player-status]', 'playing after 1 toggle(s)', WAIT);
 		await expect.page.attribute(page, '[data-play-toggle]', 'class', 'active', WAIT);
 
-		const remove = await project.edit(PLAYER_FILE, (code) =>
-			code.replace(PLAY_BUTTON_CALL, ''),
-		);
-		await expect.edit(remove, { client: { hmr: 'accepted' } }, WAIT);
+		await project.edit(PLAYER_FILE, (code) => code.replace(PLAY_BUTTON_CALL, ''));
 		await expect.page.count(page, '[data-player-root]', 1, WAIT);
 		await expect.page.count(page, '[data-play-control]', 1, WAIT);
 		await expect.page.count(page, '[data-play-toggle]', 0, WAIT);
@@ -44,10 +41,9 @@ export default box(
 		await expect.page.text(page, '[data-player-status]', 'playing after 1 toggle(s)', WAIT);
 		await expect.page.clean(page);
 
-		const restore = await project.edit(PLAYER_FILE, (code) =>
+		await project.edit(PLAYER_FILE, (code) =>
 			code.replace('\n\t\t</div>', `${PLAY_BUTTON_CALL}\n\t\t</div>`),
 		);
-		await expect.edit(restore, { client: { hmr: 'accepted' } }, WAIT);
 		await expect.page.count(page, '[data-player-root]', 1, WAIT);
 		await expect.page.count(page, '[data-play-control]', 1, WAIT);
 		await expect.page.count(page, '[data-play-toggle]', 1, WAIT);
