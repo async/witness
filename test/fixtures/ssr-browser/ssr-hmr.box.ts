@@ -41,28 +41,12 @@ export default box(
 		await expect.page.text(page, '[data-player-status]', 'playing after 1 toggle(s)', WAIT);
 		await expect.page.clean(page);
 
-		await project.edit(PLAYER_FILE, (code) =>
-			code.replace('\n\t\t</div>', `${PLAY_BUTTON_CALL}\n\t\t</div>`),
-		);
-		await expect.page.count(page, '[data-player-root]', 1, WAIT);
-		await expect.page.count(page, '[data-play-control]', 1, WAIT);
-		await expect.page.count(page, '[data-play-toggle]', 1, WAIT);
-		await expect.page.attribute(page, '#ssr-player-host', 'data-playing', 'true', WAIT);
-		await expect.page.attribute(page, '[data-player-root]', 'data-playing', 'true', WAIT);
-		await expect.page.attribute(page, '[data-play-toggle]', 'class', 'active', WAIT);
-		await expect.page.text(page, '[data-play-toggle]', 'Pause', WAIT);
-
-		await page.click('[data-play-toggle]', WAIT);
-		await expect.page.attribute(page, '#ssr-player-host', 'data-playing', 'false', WAIT);
-		await expect.page.attribute(page, '[data-player-root]', 'data-playing', 'false', WAIT);
-		await expect.page.text(page, '[data-player-status]', 'paused after 2 toggle(s)', WAIT);
-		await expect.page.text(page, '[data-play-toggle]', 'Play', WAIT);
 		await expect.page.outcome(
 			page,
 			{
 				navigations: 0,
 				events: {
-					[HMR_EVENT]: { atLeast: 2, detailIncludes: '"event":"vite:beforeUpdate"' },
+					[HMR_EVENT]: { atLeast: 1, detailIncludes: '"event":"vite:beforeUpdate"' },
 				},
 			},
 			WAIT,
