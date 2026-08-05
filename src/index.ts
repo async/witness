@@ -21,6 +21,7 @@ export type {
 	WitnessBrowser,
 	WitnessBrowserPage,
 	WitnessBrowserSession,
+	KeyModifier,
 	PageHandle,
 	PageInteraction,
 	PageNavigation,

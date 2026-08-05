@@ -27,6 +27,54 @@ export default box(
 	},
 );
 
+// type/hover/press extend the same minimal-interaction contract as click:
+// selector-string in, receipt evidence out, assertions in expect.page.*. The
+// fixture reflects everything into attributes so waits stay event-driven.
+export const InteractionVerbs = box(
+	{ name: 'type hover and press reach form-made UI state', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		// Typed text lands through real key events: data-keydowns proves the
+		// keydown listener fired per character, not one insertText operation.
+		await page.type('#field', 'hello');
+		await expect.page.attribute(page, '#field', 'data-typed', 'hello');
+		await expect.page.attribute(page, '#field', 'data-keydowns', '5');
+
+		// Hover reveals :hover-made state.
+		await page.hover('#hover-target');
+		await expect.page.attribute(page, '#hover-target', 'data-hovered', 'true');
+
+		// A chorded press reaches keyboard-made state.
+		await page.press('#field', 'Enter', { modifiers: ['Meta'] });
+		await expect.page.attribute(page, '#field', 'data-last-key', 'Meta+Enter');
+
+		await expect.page.outcome(page, { consoleErrors: 0, failedRequests: 0 });
+	},
+);
+
+export const TypeRecordsRedactedEvidence = box(
+	{ name: 'typed text is redacted in receipts unless opted out', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		// Default: redacted. Password fields are redacted even with redact: false.
+		await page.type('#field', 'plain text');
+		await page.type('#secret', 'hunter2', { redact: false });
+		await expect.page.attribute(page, '#secret', 'data-typed', 'hunter2');
+		await expect.page.clean(page);
+	},
+);
+
+export const TypeIntoMissingFieldFails = box(
+	{ name: 'typing into a missing field fails with the type timeout', modes: ['dev'] },
+	async ({ browser }) => {
+		const page = await browser.visit('/');
+
+		await page.type('#missing-field', 'anything', { timeoutMs: 1500 });
+	},
+);
+
 export const SelectorCounts = box(
 	{ name: 'selector count assertions prove exact DOM cardinality', modes: ['dev'] },
 	async ({ browser, expect }) => {

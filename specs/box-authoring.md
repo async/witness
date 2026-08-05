@@ -614,6 +614,29 @@ await expect.page.attribute(page, '[data-player-root]', 'data-playing', 'false')
 await expect.page.clean(page);
 ```
 
+Beyond `click`, the same minimal-interaction contract covers the other ways a
+user makes UI state — typing, hovering, and key presses. Selector-string in,
+receipt evidence out, assertions stay in `expect.page.*`:
+
+```ts
+// Reach form-made state; typed text is redacted in receipts by default
+// (textLength stays honest), and password fields are always redacted.
+await page.type('#email', 'user@example.com', { redact: false });
+await expect.page.attribute(page, '#email', 'data-validated', 'true');
+
+// Reach :hover-revealed state.
+await page.hover('[data-menu-trigger]');
+await expect.page.visible(page, '[data-menu]');
+
+// Reach keyboard-made state, chords included.
+await page.press('#editor', 'Enter', { modifiers: ['Meta'] });
+await expect.page.attribute(page, '#editor', 'data-submitted', 'true');
+```
+
+Every interaction lands in `pages[].interactions` under the driver witness with
+its selector and timestamp — an interaction that leaves no receipt evidence is
+not part of this surface.
+
 Build and artifact assertions:
 
 ```ts

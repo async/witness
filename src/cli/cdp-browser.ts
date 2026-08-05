@@ -292,6 +292,94 @@ function clickPointExpression(selector: string): string {
 })()`;
 }
 
+/**
+ * Focus-shaped actionability probe for key-directed verbs: same visibility
+ * rules as the click probe, then focuses the element in-page (deterministic,
+ * no overlay-interception risk, no spurious click in the evidence). `type`
+ * additionally rejects readonly fields and may clear the value; the returned
+ * `password` flag lets evidence recording force redaction.
+ */
+function focusTargetExpression(
+	selector: string,
+	options: { rejectReadonly: boolean; clear: boolean },
+): string {
+	return `(() => {
+	const element = document.querySelector(${JSON.stringify(selector)});
+	if (element === null) { return null; }
+	if (element.disabled === true) { return null; }
+	${options.rejectReadonly ? 'if (element.readOnly === true) { return null; }' : ''}
+	const style = getComputedStyle(element);
+	if (style.display === 'none' || style.visibility === 'hidden') { return null; }
+	element.scrollIntoView({ block: 'center', inline: 'center' });
+	const rect = element.getBoundingClientRect();
+	if (rect.width <= 0 || rect.height <= 0) { return null; }
+	element.focus();
+	${
+		options.clear
+			? `if ('value' in element && element.value !== '') {
+		element.value = '';
+		element.dispatchEvent(new Event('input', { bubbles: true }));
+	}`
+			: ''
+	}
+	return { focused: true, password: element.type === 'password' };
+})()`;
+}
+
+type NamedKey = { key: string; code: string; windowsVirtualKeyCode: number };
+
+/**
+ * Deliberately small key table: the named keys interaction verbs actually
+ * need, plus a printable-character fallback. Not a keyboard-layout model.
+ */
+const NAMED_KEYS: Record<string, NamedKey> = {
+	Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
+	Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+	Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+	Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+	Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+	ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+	ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+	ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+	ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+	Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+	End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+	PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+	PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+	Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32 },
+};
+
+/** Modifier keys dispatched around a chord, in a fixed press order. */
+const MODIFIER_KEYS: ReadonlyArray<{ bit: number } & NamedKey> = [
+	{ bit: 1, key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
+	{ bit: 2, key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
+	{ bit: 4, key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
+	{ bit: 8, key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 },
+];
+
+function printableKeyCode(character: string): NamedKey {
+	const upper = character.toUpperCase();
+	const code = /^[a-z]$/i.test(character)
+		? `Key${upper}`
+		: /^[0-9]$/.test(character)
+			? `Digit${character}`
+			: '';
+	return { key: character, code, windowsVirtualKeyCode: upper.charCodeAt(0) };
+}
+
+function resolveKey(name: string): { named: NamedKey; printable: boolean } {
+	const named = NAMED_KEYS[name];
+	if (named !== undefined) {
+		return { named, printable: false };
+	}
+	if (name.length === 1) {
+		return { named: printableKeyCode(name), printable: true };
+	}
+	throw new Error(
+		`press: unknown key '${name}'. Supported named keys: ${Object.keys(NAMED_KEYS).join(', ')}; any single printable character also works.`,
+	);
+}
+
 function decodeBase64(data: string): Uint8Array {
 	const binary = atob(data);
 	const bytes = new Uint8Array(binary.length);
@@ -528,6 +616,128 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				type: 'mouseReleased',
 			});
 			await Promise.all([pressed, released]);
+		},
+		type: async (selector, text, options, timeoutMs) => {
+			const target = (await waitForInPagePredicate({
+				predicateExpression: focusTargetExpression(selector, {
+					rejectReadonly: true,
+					clear: options.clear,
+				}),
+				timeoutMs,
+				describeTimeout: () =>
+					`type('${selector}') timed out after ${timeoutMs}ms: no visible, enabled, writable element matched.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			})) as { password?: boolean };
+			if (options.keyEvents) {
+				// Every character's down/up pair is pipelined on the session
+				// socket: CDP handles a session's commands in arrival order, so
+				// no round trip is paid between characters. Chrome synthesizes
+				// the char event from a keyDown that carries text.
+				const frames: Array<Promise<unknown>> = [];
+				for (const character of text) {
+					const { key, code, windowsVirtualKeyCode } = printableKeyCode(character);
+					frames.push(
+						pageConnection.send('Input.dispatchKeyEvent', {
+							type: 'keyDown',
+							text: character,
+							unmodifiedText: character,
+							key,
+							code,
+							windowsVirtualKeyCode,
+						}),
+						pageConnection.send('Input.dispatchKeyEvent', {
+							type: 'keyUp',
+							key,
+							code,
+							windowsVirtualKeyCode,
+						}),
+					);
+				}
+				await Promise.all(frames);
+			} else {
+				// One editing operation: fires beforeinput/input but no key events.
+				await pageConnection.send('Input.insertText', { text });
+			}
+			return { passwordField: target.password === true };
+		},
+		hover: async (selector, modifiers, timeoutMs) => {
+			const hoverPoint = (await waitForInPagePredicate({
+				predicateExpression: clickPointExpression(selector),
+				timeoutMs,
+				describeTimeout: () =>
+					`hover('${selector}') timed out after ${timeoutMs}ms: no visible, enabled element matched.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			})) as { x: number; y: number };
+			await pageConnection.send('Input.dispatchMouseEvent', {
+				type: 'mouseMoved',
+				x: hoverPoint.x,
+				y: hoverPoint.y,
+				button: 'none',
+				buttons: 0,
+				modifiers,
+			});
+		},
+		press: async (selector, key, modifiers, timeoutMs) => {
+			const { named, printable } = resolveKey(key);
+			await waitForInPagePredicate({
+				predicateExpression: focusTargetExpression(selector, {
+					rejectReadonly: false,
+					clear: false,
+				}),
+				timeoutMs,
+				describeTimeout: () =>
+					`press('${selector}') timed out after ${timeoutMs}ms: no visible, enabled element matched.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			});
+			const activeModifiers = MODIFIER_KEYS.filter((entry) => (modifiers & entry.bit) !== 0);
+			// Ctrl/Meta chords must never carry text, or Chrome inserts the
+			// character in addition to firing the shortcut.
+			const chordSuppressesText = (modifiers & 2) !== 0 || (modifiers & 4) !== 0;
+			const frames: Array<Promise<unknown>> = [];
+			let accumulatedMask = 0;
+			for (const modifier of activeModifiers) {
+				accumulatedMask |= modifier.bit;
+				frames.push(
+					pageConnection.send('Input.dispatchKeyEvent', {
+						type: 'rawKeyDown',
+						key: modifier.key,
+						code: modifier.code,
+						windowsVirtualKeyCode: modifier.windowsVirtualKeyCode,
+						modifiers: accumulatedMask,
+					}),
+				);
+			}
+			const mainKeyEvent = {
+				key: named.key,
+				code: named.code,
+				windowsVirtualKeyCode: named.windowsVirtualKeyCode,
+				modifiers,
+			};
+			frames.push(
+				pageConnection.send('Input.dispatchKeyEvent', {
+					...mainKeyEvent,
+					...(printable && !chordSuppressesText
+						? { type: 'keyDown', text: named.key, unmodifiedText: named.key }
+						: { type: 'rawKeyDown' }),
+				}),
+				pageConnection.send('Input.dispatchKeyEvent', { ...mainKeyEvent, type: 'keyUp' }),
+			);
+			for (const modifier of [...activeModifiers].reverse()) {
+				accumulatedMask &= ~modifier.bit;
+				frames.push(
+					pageConnection.send('Input.dispatchKeyEvent', {
+						type: 'keyUp',
+						key: modifier.key,
+						code: modifier.code,
+						windowsVirtualKeyCode: modifier.windowsVirtualKeyCode,
+						modifiers: accumulatedMask,
+					}),
+				);
+			}
+			await Promise.all(frames);
 		},
 		onConsoleMessage: (listener) => {
 			pageConnection.on('Runtime.consoleAPICalled', (params) => {
