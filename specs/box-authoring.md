@@ -631,6 +631,17 @@ await expect.page.visible(page, '[data-menu]');
 // Reach keyboard-made state, chords included.
 await page.press('#editor', 'Enter', { modifiers: ['Meta'] });
 await expect.page.attribute(page, '#editor', 'data-submitted', 'true');
+
+// Reach pointer-drag-made state (pointer events; native HTML5 DnD is not
+// driven by synthetic input) and scrolled state (wheel semantics, with an
+// event-driven confirmation that something actually scrolled).
+await page.drag('#card-3', '#top-slot');
+await expect.page.attribute(page, '#list', 'data-order', '3,1,2');
+await page.scroll('#feed', { y: 400 });
+await expect.page.attribute(page, '#feed', 'data-scroll-top');
+
+// Recorded interaction counts are themselves assertable evidence.
+await expect.page.outcome(page, { interactions: { drag: 1, scroll: 1 } });
 ```
 
 Every interaction lands in `pages[].interactions` under the driver witness with

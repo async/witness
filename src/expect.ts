@@ -722,6 +722,21 @@ export function createExpectApi(options: {
 					);
 				}
 			}
+			if (expectation.interactions !== undefined) {
+				const counts: Record<string, number> = {};
+				for (const interaction of driver.record.interactions) {
+					counts[interaction.kind] = (counts[interaction.kind] ?? 0) + 1;
+				}
+				observed.interactions = counts;
+				for (const [kind, expected] of Object.entries(expectation.interactions)) {
+					const actual = counts[kind] ?? 0;
+					if (actual !== expected) {
+						mismatches.push(
+							`interactions.${kind}: expected ${expected}, observed ${actual}`,
+						);
+					}
+				}
+			}
 
 			if (mismatches.length > 0) {
 				failAssertion(

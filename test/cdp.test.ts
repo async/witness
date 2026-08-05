@@ -1137,6 +1137,84 @@ describe('press dispatch', () => {
 	});
 });
 
+describe('drag dispatch', () => {
+	test('press, interpolated moves, and release are pipelined as one sequence', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		// Probe resolves the source at (8, 9); drag to fixed coordinates with 4
+		// interpolated steps. Libraries need movement past a drag threshold, so
+		// a press/release pair with no intermediate moves silently does nothing.
+		const dragDone = page.drag('#source', { x: 108, y: 209 }, 4, 1000);
+		await harness.nextSend(
+			(message) =>
+				message.method === 'Input.dispatchMouseEvent' &&
+				message.params?.type === 'mouseReleased',
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const frames = harness.stalledDispatches.map((message) => ({
+			type: message.params?.type,
+			buttons: message.params?.buttons,
+			x: message.params?.x,
+			y: message.params?.y,
+		}));
+		expect(frames[0]).toMatchObject({ type: 'mouseMoved', buttons: 0, x: 8, y: 9 });
+		expect(frames[1]).toMatchObject({ type: 'mousePressed', x: 8, y: 9 });
+		const moves = frames.slice(2, -1);
+		expect(moves).toHaveLength(4);
+		expect(moves.every((frame) => frame.type === 'mouseMoved' && frame.buttons === 1)).toBe(
+			true,
+		);
+		// The final interpolated move and the release both land on the target.
+		expect(moves.at(-1)).toMatchObject({ x: 108, y: 209 });
+		expect(frames.at(-1)).toMatchObject({ type: 'mouseReleased', x: 108, y: 209 });
+
+		harness.releaseStalledDispatches();
+		await dragDone;
+	});
+});
+
+describe('scroll dispatch', () => {
+	test('scroll sends one mouseWheel frame with DOM-sign deltas', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		const scrollDone = page.scroll('#scroller', 0, 120, false, 1000);
+		await harness.nextSend(
+			(message) =>
+				message.method === 'Input.dispatchMouseEvent' &&
+				message.params?.type === 'mouseWheel',
+		);
+
+		const wheelFrames = harness.stalledDispatches.filter(
+			(message) => message.params?.type === 'mouseWheel',
+		);
+		expect(wheelFrames).toHaveLength(1);
+		// DOM wheel sign: positive deltaY scrolls down.
+		expect(wheelFrames[0]!.params).toMatchObject({ deltaX: 0, deltaY: 120, x: 8, y: 9 });
+
+		harness.releaseStalledDispatches();
+		await scrollDone;
+	});
+
+	test('gesture scroll inverts the sign for synthesizeScrollGesture', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		// Per the CDP spec, synthesizeScrollGesture distances are positive to
+		// scroll UP — the opposite of wheel deltas. The driver normalizes so
+		// boxes only ever see wheel semantics.
+		await page.scroll('#scroller', 0, 120, true, 1000);
+
+		const gesture = harness.sent.find(
+			(message) => message.method === 'Input.synthesizeScrollGesture',
+		);
+		expect(gesture).toBeDefined();
+		expect(gesture!.params).toMatchObject({ xDistance: 0, yDistance: -120 });
+	});
+});
+
 type FakeBrowserProcess = {
 	endpoint: LaunchedBrowserEndpoint;
 	headless: boolean;

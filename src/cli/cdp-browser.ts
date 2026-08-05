@@ -326,6 +326,47 @@ function focusTargetExpression(
 })()`;
 }
 
+/**
+ * Scroll probe: resolves the dispatch point (element center, or viewport
+ * center for a null selector) plus the current scroll position of the target,
+ * so the driver can confirm — event-driven, never a sleep — that the wheel
+ * frame actually moved something.
+ */
+function scrollPointExpression(selector: string | null): string {
+	if (selector === null) {
+		return `(() => ({
+	x: Math.floor(innerWidth / 2),
+	y: Math.floor(innerHeight / 2),
+	before: scrollY,
+}))()`;
+	}
+	return `(() => {
+	const element = document.querySelector(${JSON.stringify(selector)});
+	if (element === null) { return null; }
+	const style = getComputedStyle(element);
+	if (style.display === 'none' || style.visibility === 'hidden') { return null; }
+	element.scrollIntoView({ block: 'center', inline: 'center' });
+	const rect = element.getBoundingClientRect();
+	if (rect.width <= 0 || rect.height <= 0) { return null; }
+	return {
+		x: rect.left + rect.width / 2,
+		y: rect.top + rect.height / 2,
+		before: element.scrollTop + element.scrollLeft,
+	};
+})()`;
+}
+
+function scrollChangedExpression(selector: string | null, before: number): string {
+	if (selector === null) {
+		return `scrollY !== ${before}`;
+	}
+	return `(() => {
+	const element = document.querySelector(${JSON.stringify(selector)});
+	if (element === null) { return false; }
+	return element.scrollTop + element.scrollLeft !== ${before};
+})()`;
+}
+
 type NamedKey = { key: string; code: string; windowsVirtualKeyCode: number };
 
 /**
@@ -738,6 +779,111 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				);
 			}
 			await Promise.all(frames);
+		},
+		drag: async (from, to, steps, timeoutMs) => {
+			const start = (await waitForInPagePredicate({
+				predicateExpression: clickPointExpression(from),
+				timeoutMs,
+				describeTimeout: () =>
+					`drag('${from}') timed out after ${timeoutMs}ms: no visible, enabled source element matched.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			})) as { x: number; y: number };
+			// The target probe runs after the source probe on purpose: the
+			// source's scrollIntoView may have moved the target's coordinates.
+			const end =
+				typeof to === 'string'
+					? ((await waitForInPagePredicate({
+							predicateExpression: clickPointExpression(to),
+							timeoutMs,
+							describeTimeout: () =>
+								`drag('${from}' -> '${to}') timed out after ${timeoutMs}ms: no visible, enabled target element matched.`,
+							evaluateExpression,
+							onExecutionContextGone: subscribeExecutionContextGone,
+						})) as { x: number; y: number })
+					: to;
+			// One pipelined pointer sequence. Intermediate moves are mandatory:
+			// drag libraries track only after movement past a threshold, so a
+			// bare press/release pair silently does nothing.
+			const moveCount = Math.max(1, steps);
+			const frames: Array<Promise<unknown>> = [
+				pageConnection.send('Input.dispatchMouseEvent', {
+					type: 'mouseMoved',
+					x: start.x,
+					y: start.y,
+					button: 'none',
+					buttons: 0,
+				}),
+				pageConnection.send('Input.dispatchMouseEvent', {
+					type: 'mousePressed',
+					x: start.x,
+					y: start.y,
+					button: 'left',
+					buttons: 1,
+					clickCount: 1,
+				}),
+			];
+			for (let index = 1; index <= moveCount; index++) {
+				frames.push(
+					pageConnection.send('Input.dispatchMouseEvent', {
+						type: 'mouseMoved',
+						x: start.x + ((end.x - start.x) * index) / moveCount,
+						y: start.y + ((end.y - start.y) * index) / moveCount,
+						button: 'left',
+						buttons: 1,
+					}),
+				);
+			}
+			frames.push(
+				pageConnection.send('Input.dispatchMouseEvent', {
+					type: 'mouseReleased',
+					x: end.x,
+					y: end.y,
+					button: 'left',
+					buttons: 0,
+					clickCount: 1,
+				}),
+			);
+			await Promise.all(frames);
+		},
+		scroll: async (target, deltaX, deltaY, gesture, timeoutMs) => {
+			const point = (await waitForInPagePredicate({
+				predicateExpression: scrollPointExpression(target),
+				timeoutMs,
+				describeTimeout: () =>
+					`scroll(${target === null ? 'page' : `'${target}'`}) timed out after ${timeoutMs}ms: no visible element matched.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			})) as { x: number; y: number; before: number };
+			if (gesture) {
+				// A real compositor gesture with momentum; the command resolves
+				// only when the gesture completes. Spec sign is "positive to
+				// scroll up" — inverted from wheel deltas — normalized here so
+				// boxes only ever see wheel semantics.
+				await pageConnection.send('Input.synthesizeScrollGesture', {
+					x: point.x,
+					y: point.y,
+					xDistance: -deltaX || 0,
+					yDistance: -deltaY || 0,
+				});
+			} else {
+				await pageConnection.send('Input.dispatchMouseEvent', {
+					type: 'mouseWheel',
+					x: point.x,
+					y: point.y,
+					deltaX,
+					deltaY,
+				});
+			}
+			// Event-driven confirmation that something scrolled, never a sleep.
+			await waitForInPagePredicate({
+				predicateExpression: scrollChangedExpression(target, point.before),
+				timeoutMs,
+				describeTimeout: () =>
+					`scroll(${target === null ? 'page' : `'${target}'`}) dispatched but nothing scrolled within ${timeoutMs}ms.`,
+				evaluateExpression,
+				onExecutionContextGone: subscribeExecutionContextGone,
+			});
 		},
 		onConsoleMessage: (listener) => {
 			pageConnection.on('Runtime.consoleAPICalled', (params) => {

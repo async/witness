@@ -103,6 +103,21 @@ export type WitnessBrowserPage = {
 	hover(selector: string, modifiers: number, timeoutMs: number): Promise<void>;
 	/** Focuses the element and dispatches one key (optionally chorded) to it. */
 	press(selector: string, key: string, modifiers: number, timeoutMs: number): Promise<void>;
+	/** Pointer drag from a source element to a target element or coordinates. */
+	drag(
+		from: string,
+		to: string | { x: number; y: number },
+		steps: number,
+		timeoutMs: number,
+	): Promise<void>;
+	/** Wheel (or compositor-gesture) scroll at an element or the viewport. */
+	scroll(
+		target: string | null,
+		deltaX: number,
+		deltaY: number,
+		gesture: boolean,
+		timeoutMs: number,
+	): Promise<void>;
 	onConsoleMessage(listener: (message: BrowserConsoleMessage) => void): void;
 	onPageError(listener: (error: BrowserPageError) => void): void;
 	onRequestFailed(listener: (request: BrowserRequestFailure) => void): void;
@@ -256,6 +271,32 @@ export type PageHandle = {
 		selector: string,
 		key: string,
 		options?: { modifiers?: KeyModifier[]; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Pointer drag from a source element to a target element or fixed
+	 * viewport coordinates, with interpolated intermediate moves (drag
+	 * libraries only track after movement past a threshold; `steps` defaults
+	 * to 4). Native HTML5 drag-and-drop (`draggable="true"`) is not driven by
+	 * synthetic pointer events and is not covered. Each drag is recorded as
+	 * page evidence; assertions stay in `expect.page.*`.
+	 */
+	drag(
+		from: string,
+		to: string | { x: number; y: number },
+		options?: { steps?: number; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Scrolls by wheel deltas (DOM sign: positive y scrolls down) at the
+	 * first element matching the selector, or the viewport for `null`. The
+	 * driver confirms — event-driven — that something actually scrolled.
+	 * `gesture: true` uses a real compositor gesture with momentum instead of
+	 * one wheel frame. Each scroll is recorded as page evidence; assertions
+	 * stay in `expect.page.*`.
+	 */
+	scroll(
+		target: string | null,
+		delta: { x?: number; y?: number },
+		options?: { gesture?: boolean; timeoutMs?: number },
 	): Promise<void>;
 	/**
 	 * Starts counting custom DOM events (for example a framework's HMR event)
@@ -696,6 +737,50 @@ export function createBrowserEvidence(options: {
 					at: new Date().toISOString(),
 				});
 				onTimeline('page press', { page: record.id, selector, key, modifiers });
+			},
+			drag: async (
+				from: string,
+				to: string | { x: number; y: number },
+				dragOptions?: { steps?: number; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = dragOptions?.timeoutMs ?? interactionTimeoutMs;
+				await page.drag(from, to, dragOptions?.steps ?? 4, timeoutMs);
+				record.interactions.push({
+					kind: 'drag',
+					selector: from,
+					to,
+					at: new Date().toISOString(),
+				});
+				onTimeline('page drag', { page: record.id, selector: from, to });
+			},
+			scroll: async (
+				target: string | null,
+				delta: { x?: number; y?: number },
+				scrollOptions?: { gesture?: boolean; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = scrollOptions?.timeoutMs ?? interactionTimeoutMs;
+				const deltaX = delta.x ?? 0;
+				const deltaY = delta.y ?? 0;
+				await page.scroll(
+					target,
+					deltaX,
+					deltaY,
+					scrollOptions?.gesture ?? false,
+					timeoutMs,
+				);
+				record.interactions.push({
+					kind: 'scroll',
+					deltaX,
+					deltaY,
+					at: new Date().toISOString(),
+					...(target === null ? {} : { selector: target }),
+				});
+				onTimeline('page scroll', {
+					page: record.id,
+					target: target ?? 'page',
+					deltaX,
+					deltaY,
+				});
 			},
 			trackEvents: async (...eventNames: string[]): Promise<void> => {
 				for (const eventName of eventNames) {

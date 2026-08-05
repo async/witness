@@ -231,12 +231,12 @@ saw what, who backs the result, and who speaks against it.
 Witness ids form an open set. A future witness registers a new id without a
 schema change. The runtime attributes evidence to four witnesses today:
 
-| id         | who                                         | testifies to                                                                                                                                                          |
-| ---------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pipeline` | the Vite server side                        | the `vite` block, `editOutcomes[]`, `builds[]`, `previews[]`, and server-side timeline events such as server starts, hot payloads, environment requests, and previews |
-| `client`   | facts that originate inside the page        | `pages[].consoleMessages`, `pages[].pageErrors`, `pages[].trackedEvents`, and `pages[].snapshots[].html` (the DOM's own statement)                                    |
-| `driver`   | facts only observable from outside the page | `pages[].failedRequests`, `pages[].navigations`, `pages[].interactions`, and `pages[].snapshots[].screenshot`                                                         |
-| `box`      | the investigator                            | `edits[]`, `assertions[]`, `captures[]`, `notes[]`, `measurements[]`, and the box lifecycle timeline events                                                           |
+| id         | who                                         | testifies to                                                                                                                                                                                                                                 |
+| ---------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pipeline` | the Vite server side                        | the `vite` block, `editOutcomes[]`, `builds[]`, `previews[]`, and server-side timeline events such as server starts, hot payloads, environment requests, and previews                                                                        |
+| `client`   | facts that originate inside the page        | `pages[].consoleMessages`, `pages[].pageErrors`, `pages[].trackedEvents`, and `pages[].snapshots[].html` (the DOM's own statement)                                                                                                           |
+| `driver`   | facts only observable from outside the page | `pages[].failedRequests`, `pages[].navigations`, `pages[].interactions` (every click/type/hover/press/drag/scroll the box performed; typed text is redacted by default and always for password fields), and `pages[].snapshots[].screenshot` |
+| `box`      | the investigator                            | `edits[]`, `assertions[]`, `captures[]`, `notes[]`, `measurements[]`, and the box lifecycle timeline events                                                                                                                                  |
 
 The witness is whose facts they are, and the channel is how they reached us.
 Today the client witness testifies through the driver's CDP relay and the

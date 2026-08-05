@@ -66,6 +66,50 @@ export const TypeRecordsRedactedEvidence = box(
 	},
 );
 
+export const DragAndScrollVerbs = box(
+	{ name: 'drag and scroll reach pointer-made UI state', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		// A pointer drag with interpolated moves lands in the drop zone.
+		await page.drag('#drag-source', '#drop-zone');
+		await expect.page.attribute(page, '#drop-zone', 'data-dropped', 'true');
+		// data-moves proves intermediate mouseMoved frames actually fired.
+		await expect.page.attribute(page, '#drag-source', 'data-moves');
+
+		// A wheel scroll moves the scroller; position reflects into data-scroll-top.
+		await page.scroll('#scroller', { y: 200 });
+		await expect.page.attribute(page, '#scroller', 'data-scroll-top');
+
+		// The recorded interaction counts are themselves assertable evidence.
+		await expect.page.outcome(page, {
+			interactions: { drag: 1, scroll: 1, click: 0 },
+			consoleErrors: 0,
+			failedRequests: 0,
+		});
+	},
+);
+
+export const InteractionCountMismatchFails = box(
+	{ name: 'interaction count expectation fails on a wrong count', modes: ['dev'] },
+	async ({ browser, expect }) => {
+		const page = await browser.visit('/');
+
+		await page.click('#counter');
+		// This must fail: one click was recorded, not two.
+		await expect.page.outcome(page, { interactions: { click: 2 } });
+	},
+);
+
+export const DragToMissingTargetFails = box(
+	{ name: 'dragging to a missing target fails with the drag timeout', modes: ['dev'] },
+	async ({ browser }) => {
+		const page = await browser.visit('/');
+
+		await page.drag('#drag-source', '#missing-drop-zone', { timeoutMs: 1500 });
+	},
+);
+
 export const TypeIntoMissingFieldFails = box(
 	{ name: 'typing into a missing field fails with the type timeout', modes: ['dev'] },
 	async ({ browser }) => {
