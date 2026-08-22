@@ -51,6 +51,7 @@ Vite's own terms: what payload Vite sent, whether the server restarted, what the
 ## What a box can prove
 
 - A route renders with every asset loaded and a clean console
+- A user-made UI state — clicked, typed, hovered, key-pressed, dragged, or scrolled into — survives an edit, with every interaction recorded as receipt evidence
 - An edit hot-updated, full-reloaded, or silently did nothing — per environment
 - A server-only edit left the browser alone
 - A config edit restarted the server with the new plugin active

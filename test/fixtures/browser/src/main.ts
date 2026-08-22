@@ -52,6 +52,90 @@ if (counter) {
 	});
 }
 
+// The text field, password field, and hover target let boxes prove the
+// type/hover/press interaction verbs through attribute-reflected state, so
+// every assertion stays event-driven (expect.page.attribute), never a sleep.
+// data-keydowns proves real key events fired (Input.insertText would not).
+for (const field of document.querySelectorAll<HTMLInputElement>('#field, #secret')) {
+	let keydowns = 0;
+	field.addEventListener('input', () => {
+		field.setAttribute('data-typed', field.value);
+	});
+	field.addEventListener('keydown', (event) => {
+		keydowns += 1;
+		field.setAttribute('data-keydowns', String(keydowns));
+		const modifiers = [
+			event.metaKey ? 'Meta' : '',
+			event.ctrlKey ? 'Control' : '',
+			event.altKey ? 'Alt' : '',
+			event.shiftKey ? 'Shift' : '',
+		]
+			.filter((name) => name !== '')
+			.join('+');
+		field.setAttribute(
+			'data-last-key',
+			modifiers === '' ? event.key : `${modifiers}+${event.key}`,
+		);
+	});
+}
+
+const hoverTarget = document.querySelector('#hover-target');
+if (hoverTarget) {
+	hoverTarget.addEventListener('mouseenter', () => {
+		hoverTarget.setAttribute('data-hovered', 'true');
+	});
+	hoverTarget.addEventListener('mouseleave', () => {
+		hoverTarget.removeAttribute('data-hovered');
+	});
+}
+
+// Pointer-event drag surface (not native HTML5 drag-and-drop, which synthetic
+// mouse events cannot drive): data-moves proves intermediate moves happened,
+// data-dropped proves the release landed inside the drop zone.
+const dragSource = document.querySelector('#drag-source');
+const dropZone = document.querySelector('#drop-zone');
+if (dragSource && dropZone) {
+	let dragging = false;
+	let moves = 0;
+	dragSource.addEventListener('mousedown', () => {
+		dragging = true;
+		moves = 0;
+		dragSource.setAttribute('data-dragging', 'true');
+	});
+	document.addEventListener('mousemove', () => {
+		if (!dragging) {
+			return;
+		}
+		moves += 1;
+		dragSource.setAttribute('data-moves', String(moves));
+	});
+	document.addEventListener('mouseup', (event) => {
+		if (!dragging) {
+			return;
+		}
+		dragging = false;
+		dragSource.removeAttribute('data-dragging');
+		const rect = dropZone.getBoundingClientRect();
+		const inside =
+			event.clientX >= rect.left &&
+			event.clientX <= rect.right &&
+			event.clientY >= rect.top &&
+			event.clientY <= rect.bottom;
+		if (inside) {
+			dropZone.setAttribute('data-dropped', 'true');
+		}
+	});
+}
+
+// The scroller reflects its scroll position into an attribute so scroll-verb
+// assertions stay event-driven.
+const scroller = document.querySelector('#scroller');
+if (scroller) {
+	scroller.addEventListener('scroll', () => {
+		scroller.setAttribute('data-scroll-top', String(Math.round(scroller.scrollTop)));
+	});
+}
+
 const playerHost = document.createElement('div');
 playerHost.setAttribute('data-player-host', '');
 document.body.append(playerHost);

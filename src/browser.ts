@@ -88,6 +88,36 @@ export type WitnessBrowserPage = {
 	waitForExpression(expression: string, timeoutMs: number): Promise<void>;
 	/** Clicks the first element matching the selector, waiting (bounded) for it to be actionable. */
 	click(selector: string, timeoutMs: number): Promise<void>;
+	/**
+	 * Focuses the first writable element matching the selector and types text
+	 * into it. Reports whether the target was a password field so evidence
+	 * recording can force redaction.
+	 */
+	type(
+		selector: string,
+		text: string,
+		options: { clear: boolean; keyEvents: boolean },
+		timeoutMs: number,
+	): Promise<{ passwordField: boolean }>;
+	/** Moves the pointer over the first actionable element matching the selector. */
+	hover(selector: string, modifiers: number, timeoutMs: number): Promise<void>;
+	/** Focuses the element and dispatches one key (optionally chorded) to it. */
+	press(selector: string, key: string, modifiers: number, timeoutMs: number): Promise<void>;
+	/** Pointer drag from a source element to a target element or coordinates. */
+	drag(
+		from: string,
+		to: string | { x: number; y: number },
+		steps: number,
+		timeoutMs: number,
+	): Promise<void>;
+	/** Wheel (or compositor-gesture) scroll at an element or the viewport. */
+	scroll(
+		target: string | null,
+		deltaX: number,
+		deltaY: number,
+		gesture: boolean,
+		timeoutMs: number,
+	): Promise<void>;
 	onConsoleMessage(listener: (message: BrowserConsoleMessage) => void): void;
 	onPageError(listener: (error: BrowserPageError) => void): void;
 	onRequestFailed(listener: (request: BrowserRequestFailure) => void): void;
@@ -114,12 +144,46 @@ export type PageNavigation = {
 	at: string;
 };
 
-/** One user-style interaction a box performed on the page. */
-export type PageInteraction = {
-	kind: 'click';
-	selector: string;
-	at: string;
+/** A chord modifier key, recorded by name in page evidence. */
+export type KeyModifier = 'Alt' | 'Control' | 'Meta' | 'Shift';
+
+/** CDP Input-domain modifier bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8. */
+const KEY_MODIFIER_BITS: Record<KeyModifier, number> = {
+	Alt: 1,
+	Control: 2,
+	Meta: 4,
+	Shift: 8,
 };
+
+function keyModifierMask(modifiers: readonly KeyModifier[] | undefined): number {
+	let mask = 0;
+	for (const modifier of modifiers ?? []) {
+		mask |= KEY_MODIFIER_BITS[modifier];
+	}
+	return mask;
+}
+
+/** How many characters of typed text `redact: false` may record verbatim. */
+const RECORDED_TEXT_CAP = 512;
+
+/** One user-style interaction a box performed on the page. */
+export type PageInteraction =
+	| { kind: 'click'; selector: string; at: string }
+	| {
+			kind: 'type';
+			selector: string;
+			at: string;
+			/** Always recorded, redacted or not: the honest length of the typed text. */
+			textLength: number;
+			redacted: boolean;
+			/** Present only with `redact: false`; capped at RECORDED_TEXT_CAP chars. */
+			text?: string;
+			truncated?: boolean;
+	  }
+	| { kind: 'hover'; selector: string; at: string }
+	| { kind: 'press'; selector: string; key: string; modifiers: KeyModifier[]; at: string }
+	| { kind: 'drag'; selector: string; to: string | { x: number; y: number }; at: string }
+	| { kind: 'scroll'; deltaX: number; deltaY: number; at: string; selector?: string };
 
 /** One tracked custom DOM event observed in the page. */
 export type TrackedPageEvent = {
@@ -145,7 +209,7 @@ export type PageRecord = {
 	navigations: PageNavigation[];
 	/** Per event name, every occurrence observed since trackEvents(name). */
 	trackedEvents: Record<string, TrackedPageEvent[]>;
-	/** Interactions the box performed on this page (clicks), in order. */
+	/** Interactions the box performed on this page (click/type/hover/press/drag/scroll), in order. */
 	interactions: PageInteraction[];
 };
 
@@ -174,6 +238,66 @@ export type PageHandle = {
 	 * page evidence; assertions stay in `expect.page.*`.
 	 */
 	click(selector: string, options?: { timeoutMs?: number }): Promise<void>;
+	/**
+	 * Focuses the first writable element matching the selector (bounded,
+	 * event-driven) and types text into it — the interaction primitive for
+	 * reaching form-made UI state before an edit. By default the typed text is
+	 * redacted in page evidence (`textLength` stays honest); `redact: false`
+	 * records it verbatim, except into password fields, which are always
+	 * redacted. `keyEvents: false` inserts the text in one editing operation
+	 * without key events. Assertions stay in `expect.page.*`.
+	 */
+	type(
+		selector: string,
+		text: string,
+		options?: { clear?: boolean; keyEvents?: boolean; redact?: boolean; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Moves the pointer over the first actionable element matching the
+	 * selector, so `:hover`-revealed state becomes reachable. Each hover is
+	 * recorded as page evidence; assertions stay in `expect.page.*`.
+	 */
+	hover(
+		selector: string,
+		options?: { modifiers?: KeyModifier[]; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Focuses the element and presses one key, optionally chorded with
+	 * modifiers (for example `press('#form', 'Enter', { modifiers: ['Meta'] })`).
+	 * Each press is recorded as page evidence; assertions stay in
+	 * `expect.page.*`.
+	 */
+	press(
+		selector: string,
+		key: string,
+		options?: { modifiers?: KeyModifier[]; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Pointer drag from a source element to a target element or fixed
+	 * viewport coordinates, with interpolated intermediate moves (drag
+	 * libraries only track after movement past a threshold; `steps` defaults
+	 * to 4). Native HTML5 drag-and-drop (`draggable="true"`) is not driven by
+	 * synthetic pointer events and is not covered. Each drag is recorded as
+	 * page evidence; assertions stay in `expect.page.*`.
+	 */
+	drag(
+		from: string,
+		to: string | { x: number; y: number },
+		options?: { steps?: number; timeoutMs?: number },
+	): Promise<void>;
+	/**
+	 * Scrolls by wheel deltas (DOM sign: positive y scrolls down) at the
+	 * first element matching the selector, or the viewport for `null`. The
+	 * driver confirms — event-driven — that something actually scrolled.
+	 * `gesture: true` uses a real compositor gesture with momentum instead of
+	 * one wheel frame. Each scroll is recorded as page evidence; assertions
+	 * stay in `expect.page.*`.
+	 */
+	scroll(
+		target: string | null,
+		delta: { x?: number; y?: number },
+		options?: { gesture?: boolean; timeoutMs?: number },
+	): Promise<void>;
 	/**
 	 * Starts counting custom DOM events (for example a framework's HMR event)
 	 * in the live page. Observed events land in the page receipt evidence and
@@ -534,6 +658,129 @@ export function createBrowserEvidence(options: {
 					at: new Date().toISOString(),
 				});
 				onTimeline('page click', { page: record.id, selector });
+			},
+			type: async (
+				selector: string,
+				text: string,
+				typeOptions?: {
+					clear?: boolean;
+					keyEvents?: boolean;
+					redact?: boolean;
+					timeoutMs?: number;
+				},
+			): Promise<void> => {
+				const timeoutMs = typeOptions?.timeoutMs ?? interactionTimeoutMs;
+				const { passwordField } = await page.type(
+					selector,
+					text,
+					{
+						clear: typeOptions?.clear ?? false,
+						keyEvents: typeOptions?.keyEvents ?? true,
+					},
+					timeoutMs,
+				);
+				// Redaction is the default; password fields are redacted even when
+				// the box opts out — receipts are committed and read by agents.
+				const redacted = passwordField || (typeOptions?.redact ?? true);
+				const interaction: PageInteraction = redacted
+					? {
+							kind: 'type',
+							selector,
+							at: new Date().toISOString(),
+							textLength: text.length,
+							redacted: true,
+						}
+					: {
+							kind: 'type',
+							selector,
+							at: new Date().toISOString(),
+							textLength: text.length,
+							redacted: false,
+							text: text.slice(0, RECORDED_TEXT_CAP),
+							...(text.length > RECORDED_TEXT_CAP ? { truncated: true } : {}),
+						};
+				record.interactions.push(interaction);
+				onTimeline('page type', {
+					page: record.id,
+					selector,
+					textLength: text.length,
+					redacted,
+					...(passwordField ? { reason: 'password-field' } : {}),
+				});
+			},
+			hover: async (
+				selector: string,
+				hoverOptions?: { modifiers?: KeyModifier[]; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = hoverOptions?.timeoutMs ?? interactionTimeoutMs;
+				await page.hover(selector, keyModifierMask(hoverOptions?.modifiers), timeoutMs);
+				record.interactions.push({
+					kind: 'hover',
+					selector,
+					at: new Date().toISOString(),
+				});
+				onTimeline('page hover', { page: record.id, selector });
+			},
+			press: async (
+				selector: string,
+				key: string,
+				pressOptions?: { modifiers?: KeyModifier[]; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = pressOptions?.timeoutMs ?? interactionTimeoutMs;
+				const modifiers = pressOptions?.modifiers ?? [];
+				await page.press(selector, key, keyModifierMask(modifiers), timeoutMs);
+				record.interactions.push({
+					kind: 'press',
+					selector,
+					key,
+					modifiers,
+					at: new Date().toISOString(),
+				});
+				onTimeline('page press', { page: record.id, selector, key, modifiers });
+			},
+			drag: async (
+				from: string,
+				to: string | { x: number; y: number },
+				dragOptions?: { steps?: number; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = dragOptions?.timeoutMs ?? interactionTimeoutMs;
+				await page.drag(from, to, dragOptions?.steps ?? 4, timeoutMs);
+				record.interactions.push({
+					kind: 'drag',
+					selector: from,
+					to,
+					at: new Date().toISOString(),
+				});
+				onTimeline('page drag', { page: record.id, selector: from, to });
+			},
+			scroll: async (
+				target: string | null,
+				delta: { x?: number; y?: number },
+				scrollOptions?: { gesture?: boolean; timeoutMs?: number },
+			): Promise<void> => {
+				const timeoutMs = scrollOptions?.timeoutMs ?? interactionTimeoutMs;
+				const deltaX = delta.x ?? 0;
+				const deltaY = delta.y ?? 0;
+				await page.scroll(
+					target,
+					deltaX,
+					deltaY,
+					scrollOptions?.gesture ?? false,
+					timeoutMs,
+				);
+				record.interactions.push({
+					kind: 'scroll',
+					deltaX,
+					deltaY,
+					at: new Date().toISOString(),
+					...(target === null ? {} : { selector: target }),
+				});
+				onTimeline('page scroll', {
+					page: record.id,
+					target: target ?? 'page',
+					deltaX,
+					deltaY,
+				});
 			},
 			trackEvents: async (...eventNames: string[]): Promise<void> => {
 				for (const eventName of eventNames) {

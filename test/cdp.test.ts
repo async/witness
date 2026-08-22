@@ -864,12 +864,13 @@ describe('cdp browser connection (context = session)', () => {
 });
 
 /**
- * Click-shaped harness: auto-responds to the page setup and actionability
- * probe, but withholds every Input.dispatchMouseEvent response. Seeing the
- * release frame on the wire while the press response is withheld proves the
- * driver pipelines the pair instead of paying a round trip between them.
+ * Interaction-shaped harness: auto-responds to the page setup and actionability
+ * probe, but withholds every Input.* dispatch response (mouse, key, insertText).
+ * Seeing a later frame on the wire while an earlier response is withheld proves
+ * the driver pipelines the sequence instead of paying a round trip per frame.
  */
-function createStalledDispatchHarness() {
+function createStalledDispatchHarness(options?: { probeValue?: unknown }) {
+	const probeValue = options?.probeValue === undefined ? { x: 8, y: 9 } : options.probeValue;
 	const sent: SentMessage[] = [];
 	const stalledDispatches: SentMessage[] = [];
 	const messageListeners: Array<(data: string) => void> = [];
@@ -891,11 +892,16 @@ function createStalledDispatchHarness() {
 			return { sessionId: 'session-1' };
 		}
 		if (message.method === 'Runtime.evaluate') {
-			// The actionability probe resolves an immediately clickable point.
-			return { result: { value: { x: 8, y: 9 } } };
+			// The actionability/focus probe resolves immediately with probeValue.
+			return { result: { value: probeValue } };
 		}
 		return {};
 	};
+	const STALLED_METHODS = new Set([
+		'Input.dispatchMouseEvent',
+		'Input.dispatchKeyEvent',
+		'Input.insertText',
+	]);
 	const socket: CdpSocket = {
 		send: (data) => {
 			const message = JSON.parse(data) as SentMessage;
@@ -906,7 +912,7 @@ function createStalledDispatchHarness() {
 					sendWaiters.splice(index, 1);
 				}
 			}
-			if (message.method === 'Input.dispatchMouseEvent') {
+			if (message.method !== undefined && STALLED_METHODS.has(message.method)) {
 				stalledDispatches.push(message);
 				return;
 			}
@@ -925,11 +931,11 @@ function createStalledDispatchHarness() {
 		return new Promise((notify) => sendWaiters.push({ matches, notify }));
 	};
 	const releaseStalledDispatches = (): void => {
-		for (const dispatch of stalledDispatches) {
+		for (const dispatch of stalledDispatches.splice(0)) {
 			deliver({ id: dispatch.id, result: {} });
 		}
 	};
-	return { socket, stalledDispatches, nextSend, releaseStalledDispatches };
+	return { socket, sent, stalledDispatches, nextSend, releaseStalledDispatches };
 }
 
 describe('click input pipelining', () => {
@@ -958,6 +964,254 @@ describe('click input pipelining', () => {
 
 		harness.releaseStalledDispatches();
 		await clickDone;
+	});
+});
+
+async function openHarnessPage(harness: ReturnType<typeof createStalledDispatchHarness>) {
+	const { endpoint } = createFakeEndpoint();
+	const connection = await connectCdpBrowser(endpoint, {
+		openSocket: () => Promise.resolve(harness.socket),
+	});
+	const session = await connection.createContextSession();
+	return session.newPage();
+}
+
+describe('type input pipelining', () => {
+	test('per-character key events are pipelined without per-frame round trips', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		const typeDone = page.type('#field', 'hi', { clear: false, keyEvents: true }, 1000);
+		await harness.nextSend(
+			(message) =>
+				message.method === 'Input.dispatchKeyEvent' && message.params?.type === 'keyDown',
+		);
+		// Every key response is withheld, so all four frames on the wire proves
+		// the driver never awaited a round trip between characters.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const frames = harness.stalledDispatches.map((message) => [
+			message.params?.type,
+			message.params?.text,
+		]);
+		expect(frames).toEqual([
+			['keyDown', 'h'],
+			['keyUp', undefined],
+			['keyDown', 'i'],
+			['keyUp', undefined],
+		]);
+
+		harness.releaseStalledDispatches();
+		await typeDone;
+	});
+
+	test('keyEvents: false sends exactly one Input.insertText', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		const typeDone = page.type(
+			'#field',
+			'secret phrase',
+			{ clear: false, keyEvents: false },
+			1000,
+		);
+		await harness.nextSend((message) => message.method === 'Input.insertText');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const inputFrames = harness.stalledDispatches.filter((message) =>
+			message.method?.startsWith('Input.'),
+		);
+		expect(inputFrames).toHaveLength(1);
+		expect(inputFrames[0]!.method).toBe('Input.insertText');
+		expect(inputFrames[0]!.params?.text).toBe('secret phrase');
+
+		harness.releaseStalledDispatches();
+		await typeDone;
+	});
+
+	test('the probe focuses the element in-page before any key dispatch', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		const typeDone = page.type('#field', 'a', { clear: false, keyEvents: true }, 1000);
+		await harness.nextSend((message) => message.method === 'Input.dispatchKeyEvent');
+
+		const probes = harness.sent.filter((message) => message.method === 'Runtime.evaluate');
+		expect(
+			probes.some((message) => String(message.params?.expression ?? '').includes('.focus()')),
+		).toBe(true);
+
+		harness.releaseStalledDispatches();
+		await typeDone;
+	});
+});
+
+describe('hover dispatch', () => {
+	test('hover sends exactly one mouseMoved with no buttons', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		const hoverDone = page.hover('#target', 0, 1000);
+		await harness.nextSend((message) => message.method === 'Input.dispatchMouseEvent');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(harness.stalledDispatches).toHaveLength(1);
+		const frame = harness.stalledDispatches[0]!;
+		expect(frame.params?.type).toBe('mouseMoved');
+		expect(frame.params?.button).toBe('none');
+		expect(frame.params?.buttons).toBe(0);
+		expect(frame.params?.x).toBe(8);
+		expect(frame.params?.y).toBe(9);
+
+		harness.releaseStalledDispatches();
+		await hoverDone;
+	});
+});
+
+describe('press dispatch', () => {
+	test('Enter uses rawKeyDown with its virtual key code and no text', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		const pressDone = page.press('#field', 'Enter', 0, 1000);
+		await harness.nextSend((message) => message.method === 'Input.dispatchKeyEvent');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const frames = harness.stalledDispatches;
+		expect(frames).toHaveLength(2);
+		expect(frames[0]!.params?.type).toBe('rawKeyDown');
+		expect(frames[0]!.params?.windowsVirtualKeyCode).toBe(13);
+		expect(frames[0]!.params?.text).toBeUndefined();
+		expect(frames[1]!.params?.type).toBe('keyUp');
+
+		harness.releaseStalledDispatches();
+		await pressDone;
+	});
+
+	test('a Meta chord carries modifier mask 4 and never inserts text', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		// Meta bitmask is 4. Sending text alongside a Meta/Ctrl chord makes
+		// Chrome both insert the character and fire the shortcut.
+		const pressDone = page.press('#field', 'a', 4, 1000);
+		await harness.nextSend((message) => message.method === 'Input.dispatchKeyEvent');
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const frames = harness.stalledDispatches.map((message) => ({
+			type: message.params?.type,
+			key: message.params?.key,
+			modifiers: message.params?.modifiers,
+			text: message.params?.text,
+		}));
+		expect(frames).toEqual([
+			{ type: 'rawKeyDown', key: 'Meta', modifiers: 4, text: undefined },
+			{ type: 'rawKeyDown', key: 'a', modifiers: 4, text: undefined },
+			{ type: 'keyUp', key: 'a', modifiers: 4, text: undefined },
+			{ type: 'keyUp', key: 'Meta', modifiers: 0, text: undefined },
+		]);
+
+		harness.releaseStalledDispatches();
+		await pressDone;
+	});
+
+	test('an unknown key name is rejected with the supported names', async () => {
+		const harness = createStalledDispatchHarness({
+			probeValue: { focused: true, password: false },
+		});
+		const page = await openHarnessPage(harness);
+
+		await expect(page.press('#field', 'NoSuchKey', 0, 1000)).rejects.toThrow(
+			/unknown key 'NoSuchKey'.*Enter/i,
+		);
+	});
+});
+
+describe('drag dispatch', () => {
+	test('press, interpolated moves, and release are pipelined as one sequence', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		// Probe resolves the source at (8, 9); drag to fixed coordinates with 4
+		// interpolated steps. Libraries need movement past a drag threshold, so
+		// a press/release pair with no intermediate moves silently does nothing.
+		const dragDone = page.drag('#source', { x: 108, y: 209 }, 4, 1000);
+		await harness.nextSend(
+			(message) =>
+				message.method === 'Input.dispatchMouseEvent' &&
+				message.params?.type === 'mouseReleased',
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const frames = harness.stalledDispatches.map((message) => ({
+			type: message.params?.type,
+			buttons: message.params?.buttons,
+			x: message.params?.x,
+			y: message.params?.y,
+		}));
+		expect(frames[0]).toMatchObject({ type: 'mouseMoved', buttons: 0, x: 8, y: 9 });
+		expect(frames[1]).toMatchObject({ type: 'mousePressed', x: 8, y: 9 });
+		const moves = frames.slice(2, -1);
+		expect(moves).toHaveLength(4);
+		expect(moves.every((frame) => frame.type === 'mouseMoved' && frame.buttons === 1)).toBe(
+			true,
+		);
+		// The final interpolated move and the release both land on the target.
+		expect(moves.at(-1)).toMatchObject({ x: 108, y: 209 });
+		expect(frames.at(-1)).toMatchObject({ type: 'mouseReleased', x: 108, y: 209 });
+
+		harness.releaseStalledDispatches();
+		await dragDone;
+	});
+});
+
+describe('scroll dispatch', () => {
+	test('scroll sends one mouseWheel frame with DOM-sign deltas', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		const scrollDone = page.scroll('#scroller', 0, 120, false, 1000);
+		await harness.nextSend(
+			(message) =>
+				message.method === 'Input.dispatchMouseEvent' &&
+				message.params?.type === 'mouseWheel',
+		);
+
+		const wheelFrames = harness.stalledDispatches.filter(
+			(message) => message.params?.type === 'mouseWheel',
+		);
+		expect(wheelFrames).toHaveLength(1);
+		// DOM wheel sign: positive deltaY scrolls down.
+		expect(wheelFrames[0]!.params).toMatchObject({ deltaX: 0, deltaY: 120, x: 8, y: 9 });
+
+		harness.releaseStalledDispatches();
+		await scrollDone;
+	});
+
+	test('gesture scroll inverts the sign for synthesizeScrollGesture', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		// Per the CDP spec, synthesizeScrollGesture distances are positive to
+		// scroll UP — the opposite of wheel deltas. The driver normalizes so
+		// boxes only ever see wheel semantics.
+		await page.scroll('#scroller', 0, 120, true, 1000);
+
+		const gesture = harness.sent.find(
+			(message) => message.method === 'Input.synthesizeScrollGesture',
+		);
+		expect(gesture).toBeDefined();
+		expect(gesture!.params).toMatchObject({ xDistance: 0, yDistance: -120 });
 	});
 });
 

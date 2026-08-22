@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 - 2026-08-22
+
+### Added
+
+- Add `type`, `hover`, `press`, `drag`, and `scroll` page interaction verbs, each recorded as driver-witnessed receipt evidence with typed text redacted by default and always for password fields.
+- Add `interactions` counts to `expect.page.outcome` so recorded interaction evidence is directly assertable.
+
 ## 0.8.0 - 2026-07-03
 
 ### Added

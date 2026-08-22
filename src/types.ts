@@ -1,5 +1,10 @@
 import type { InlineConfig, ViteDevServer } from 'vite';
-import type { WitnessBrowser, BrowserVisitOptions, PageHandle } from './browser.ts';
+import type {
+	WitnessBrowser,
+	BrowserVisitOptions,
+	PageHandle,
+	PageInteraction,
+} from './browser.ts';
 import type { WitnessFileSystem } from './filesystem.ts';
 import type { BoxWitnesses, WitnessId } from './witness.ts';
 
@@ -324,6 +329,8 @@ export type PageOutcomeExpectation = {
 	consoleErrors?: number;
 	/** Exact number of failed network requests. */
 	failedRequests?: number;
+	/** Exact recorded interaction counts per verb. Omitted kinds are not checked. */
+	interactions?: Partial<Record<PageInteraction['kind'], number>>;
 	/** Tracked DOM events that must have fired. Requires `page.trackEvents(name)` first. */
 	events?: Record<string, PageEventExpectation>;
 };

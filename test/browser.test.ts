@@ -384,6 +384,175 @@ describe.skipIf(!availability.available)('witness browser evidence', () => {
 	);
 
 	test(
+		'type, hover, and press become driver-witnessed receipt evidence',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(root, 'type hover and press reach form-made UI state');
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const boxReceipt = receipt.boxes[0]!;
+			const page = boxReceipt.pages[0]! as PageEntry & {
+				interactions: Array<Record<string, unknown>>;
+			};
+
+			expect(page.interactions).toEqual([
+				expect.objectContaining({
+					kind: 'type',
+					selector: '#field',
+					textLength: 5,
+					redacted: true,
+				}),
+				expect.objectContaining({ kind: 'hover', selector: '#hover-target' }),
+				expect.objectContaining({
+					kind: 'press',
+					selector: '#field',
+					key: 'Enter',
+					modifiers: ['Meta'],
+				}),
+			]);
+			// Redacted evidence must not carry the typed text.
+			expect(page.interactions[0]).not.toHaveProperty('text');
+
+			const timelineTypes = boxReceipt.timeline.map((event) => event.type);
+			expect(timelineTypes).toEqual(
+				expect.arrayContaining(['page type', 'page hover', 'page press']),
+			);
+			// The new timeline types must land on the driver witness: unmapped
+			// types silently default to 'box', which corrupts attribution.
+			const driverEvents = boxReceipt.timeline.filter((event) =>
+				['page type', 'page hover', 'page press'].includes(String(event.type)),
+			) as Array<{ witness?: string }>;
+			expect(driverEvents.length).toBeGreaterThanOrEqual(3);
+			expect(driverEvents.every((event) => event.witness === 'driver')).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'redact: false records text verbatim except into password fields',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'typed text is redacted in receipts unless opted out',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const page = receipt.boxes[0]!.pages[0]! as PageEntry & {
+				interactions: Array<Record<string, unknown>>;
+			};
+
+			const [plainType, passwordType] = page.interactions;
+			expect(plainType).toMatchObject({
+				kind: 'type',
+				selector: '#field',
+				textLength: 10,
+				redacted: true,
+			});
+			// Password fields force redaction even when the box opted out.
+			expect(passwordType).toMatchObject({
+				kind: 'type',
+				selector: '#secret',
+				textLength: 7,
+				redacted: true,
+			});
+			expect(passwordType).not.toHaveProperty('text');
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'drag and scroll become receipt evidence with assertable counts',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(root, 'drag and scroll reach pointer-made UI state');
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status, result.boxes[0]?.error?.message).toBe('passed');
+
+			const receipt = await readReceipt(result.receiptPath);
+			const boxReceipt = receipt.boxes[0]!;
+			const page = boxReceipt.pages[0]! as PageEntry & {
+				interactions: Array<Record<string, unknown>>;
+			};
+
+			expect(page.interactions).toEqual([
+				expect.objectContaining({
+					kind: 'drag',
+					selector: '#drag-source',
+					to: '#drop-zone',
+				}),
+				expect.objectContaining({ kind: 'scroll', deltaX: 0, deltaY: 200 }),
+			]);
+
+			const timelineTypes = boxReceipt.timeline.map((event) => event.type);
+			expect(timelineTypes).toEqual(expect.arrayContaining(['page drag', 'page scroll']));
+			const driverEvents = boxReceipt.timeline.filter((event) =>
+				['page drag', 'page scroll'].includes(String(event.type)),
+			) as Array<{ witness?: string }>;
+			expect(driverEvents.every((event) => event.witness === 'driver')).toBe(true);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'a wrong interaction count fails the outcome assertion',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'interaction count expectation fails on a wrong count',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status).toBe('failed');
+			const message = result.boxes[0]?.error?.message ?? '';
+			expect(message).toContain('interactions.click: expected 2, observed 1');
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'dragging to a missing target fails with the drag timeout message',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'dragging to a missing target fails with the drag timeout',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status).toBe('failed');
+			const message = result.boxes[0]?.error?.message ?? '';
+			expect(message).toContain("drag('#drag-source' -> '#missing-drop-zone') timed out");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		'typing into a missing field fails with the type timeout message',
+		async () => {
+			const root = await createFixtureProject();
+			const boxes = await selectBoxes(
+				root,
+				'typing into a missing field fails with the type timeout',
+			);
+			const result = await runBoxes({ root, boxes, fileSystem, browser: hostBrowser });
+
+			expect(result.status).toBe('failed');
+			const message = result.boxes[0]?.error?.message ?? '';
+			expect(message).toContain("type('#missing-field') timed out after 1500ms");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
 		'selector count assertions prove exact DOM cardinality',
 		async () => {
 			const root = await createFixtureProject();
