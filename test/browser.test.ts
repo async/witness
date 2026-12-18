@@ -273,10 +273,12 @@ describe.skipIf(!availability.available)('witness browser evidence', () => {
 			const boxReceipt = receipt.boxes[0]!;
 			const page = boxReceipt.pages[0]!;
 
-			// Browser-side event evidence: every observed event with timestamp + detail.
+			// The page pings from load, before trackEvents runs, so the first tick seen varies; none after it may be lost.
 			const observed = page.trackedEvents['fixture:ping']!;
 			expect(observed.length).toBeGreaterThanOrEqual(2);
-			expect(observed[0]!.detail).toMatchObject({ tick: 1 });
+			const ticks = observed.map((event) => (event.detail as { tick: number }).tick);
+			expect(ticks[0]).toBeGreaterThanOrEqual(1);
+			expect(ticks).toEqual(ticks.map((_, index) => ticks[0]! + index));
 			expect(typeof observed[0]!.at).toBe('string');
 
 			// No navigation happened after the initial load.
