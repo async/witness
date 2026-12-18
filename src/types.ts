@@ -2,6 +2,7 @@ import type { InlineConfig, ViteDevServer } from 'vite';
 import type {
 	WitnessBrowser,
 	BrowserVisitOptions,
+	InteractionReceipt,
 	PageHandle,
 	PageInteraction,
 } from './browser.ts';
@@ -333,6 +334,75 @@ export type PageOutcomeExpectation = {
 	interactions?: Partial<Record<PageInteraction['kind'], number>>;
 	/** Tracked DOM events that must have fired. Requires `page.trackEvents(name)` first. */
 	events?: Record<string, PageEventExpectation>;
+	/**
+	 * Event streams and websockets still open right now. Vite's own HMR
+	 * websocket is never counted. A number is an exact count.
+	 */
+	openConnections?: number | ConnectionCountExpectation;
+};
+
+/**
+ * A count or measurement bound. A plain number means exactly that value;
+ * the object form combines `exactly`, `atMost`, and `atLeast`.
+ */
+export type CountExpectation = number | { exactly?: number; atMost?: number; atLeast?: number };
+
+/** A budget for a measured value, for example `{ atMost: 200 }` milliseconds. */
+export type BudgetExpectation = { atMost: number };
+
+export type ConnectionCountExpectation = Exclude<CountExpectation, number> & {
+	/** Only count this kind of connection. */
+	kind?: 'event-stream' | 'websocket';
+	/** Only count connections whose URL contains this text. */
+	url?: string;
+};
+
+export type RequestCountExpectation = Exclude<CountExpectation, number> & {
+	/** Only count requests whose URL contains this text, for example '/api/jobs'. */
+	url?: string;
+	/** Only count requests with this HTTP method, for example 'POST'. */
+	method?: string;
+};
+
+/**
+ * What the page is expected to have done after one interaction. Every
+ * omitted field is not checked; the vocabulary matches the receipt's
+ * `pages[].interactions[].reaction` block.
+ */
+export type InteractionExpectation = {
+	/** false = the interaction must not load a new document (no full reload). */
+	documentReplaced?: boolean;
+	/** Main-frame navigations the interaction caused, in-page ones included. */
+	navigations?: CountExpectation;
+	/** Requests the interaction caused; a list applies every entry. */
+	requests?: number | RequestCountExpectation | RequestCountExpectation[];
+	/** How many distinct requests were sent more than once (same method and URL). */
+	duplicateRequests?: CountExpectation;
+	/** Summed layout-shift score of everything that moved outside the pressed element. */
+	layoutShift?: BudgetExpectation;
+	/** Milliseconds from the input to the first paint after it was handled. */
+	nextPaintMs?: BudgetExpectation;
+	/** Milliseconds from the input until the page went quiet: no DOM change, no pending request. */
+	settledMs?: BudgetExpectation;
+	/** Main-thread tasks of 50ms or longer while the page reacted. */
+	longTasks?: CountExpectation;
+};
+
+export type InteractionWaitOptions = ExpectWaitOptions & {
+	/**
+	 * How long the page must stay quiet before it counts as settled.
+	 * Default 500ms.
+	 */
+	quietMs?: number;
+};
+
+/** Wait options for the `expect.page.*` DOM waits. */
+export type PageWaitOptions = ExpectWaitOptions & {
+	/**
+	 * Reload the page first, then wait: one line proves state survives a
+	 * refresh. The reload is recorded as a 'reload' interaction.
+	 */
+	afterReload?: boolean;
 };
 
 export type ArtifactTextExpectation = {
@@ -365,13 +435,13 @@ export type PageExpectApi = {
 		page: PageHandle,
 		selector: string,
 		expected: string,
-		options?: ExpectWaitOptions,
+		options?: PageWaitOptions,
 	): Promise<void>;
 	/** Waits until the page body text contains / no longer contains fragments. */
 	bodyText(
 		page: PageHandle,
 		expectation: BodyTextExpectation,
-		options?: ExpectWaitOptions,
+		options?: PageWaitOptions,
 	): Promise<void>;
 	/**
 	 * Waits until the selector's element carries the attribute. With a string
@@ -383,25 +453,25 @@ export type PageExpectApi = {
 		selector: string,
 		attributeName: string,
 		expected?: string | null,
-		options?: ExpectWaitOptions,
+		options?: PageWaitOptions,
 	): Promise<void>;
 	/** Waits until the selector matches an element in the DOM. */
-	exists(page: PageHandle, selector: string, options?: ExpectWaitOptions): Promise<void>;
+	exists(page: PageHandle, selector: string, options?: PageWaitOptions): Promise<void>;
 	/** Waits until the selector matches exactly the expected number of elements. */
 	count(
 		page: PageHandle,
 		selector: string,
 		expected: number,
-		options?: ExpectWaitOptions,
+		options?: PageWaitOptions,
 	): Promise<void>;
 	/** Waits until the selector matches a visible element. */
-	visible(page: PageHandle, selector: string, options?: ExpectWaitOptions): Promise<void>;
+	visible(page: PageHandle, selector: string, options?: PageWaitOptions): Promise<void>;
 	/** Waits until every given computed style property matches. */
 	computedStyle(
 		page: PageHandle,
 		selector: string,
 		styles: Record<string, string>,
-		options?: ExpectWaitOptions,
+		options?: PageWaitOptions,
 	): Promise<void>;
 	/**
 	 * Declaratively checks the recorded page evidence (navigations, console
@@ -442,6 +512,17 @@ export type ExpectApi = {
 		change: EditReceipt,
 		expectation: EditExpectation,
 		options?: ExpectWaitOptions,
+	): Promise<void>;
+	/**
+	 * Declares what the page should have done after one interaction — the
+	 * value a page verb returned. Waits (bounded) for the page to settle, then
+	 * diffs the expectation against the recorded reaction and reports every
+	 * mismatch at once.
+	 */
+	interaction(
+		interaction: InteractionReceipt,
+		expectation: InteractionExpectation,
+		options?: InteractionWaitOptions,
 	): Promise<void>;
 	page: PageExpectApi;
 	html: {

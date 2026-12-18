@@ -1,11 +1,16 @@
 import {
+	getInteractionWindow,
 	getPageDriver,
+	settleInteraction,
+	settleLatestInteraction,
 	syncTrackedEvents,
 	trackedEventCountExpression,
 	trackedEventMatchCountExpression,
 	trackedEventMatchesDetail,
 } from './browser.ts';
-import type { PageHandle } from './browser.ts';
+import type { InteractionReceipt, PageHandle } from './browser.ts';
+import { DEFAULT_SETTLE_QUIET_MS } from './page-activity.ts';
+import type { InteractionReaction } from './page-activity.ts';
 import { glob } from 'tinyglobby';
 import type { EvidenceStore } from './evidence.ts';
 import { classifyEditOutcome, WitnessTimeoutError } from './evidence.ts';
@@ -19,6 +24,7 @@ import type {
 	BodyTextExpectation,
 	BuildForbidsOptions,
 	BuildHandle,
+	CountExpectation,
 	EditEnvironmentExpectation,
 	EditExpectation,
 	EditOutcomePredicate,
@@ -27,8 +33,12 @@ import type {
 	EnvironmentResponse,
 	ExpectApi,
 	ExpectWaitOptions,
+	InteractionExpectation,
+	InteractionWaitOptions,
 	PageExpectApi,
 	PageOutcomeExpectation,
+	PageWaitOptions,
+	RequestCountExpectation,
 	ResponseExpectation,
 } from './types.ts';
 
@@ -434,10 +444,14 @@ export function createExpectApi(options: {
 		page: PageHandle;
 		condition: string;
 		timeoutMs: number;
+		afterReload?: boolean;
 		describeFailure(): Promise<string>;
 	}): Promise<void> => {
 		const { assertion, page, condition, timeoutMs, describeFailure } = args;
 		const driver = getPageDriver(page, `expect.${assertion}`);
+		if (args.afterReload === true) {
+			await page.reload();
+		}
 		try {
 			await driver.page.waitForExpression(condition, timeoutMs);
 		} catch {
@@ -452,13 +466,14 @@ export function createExpectApi(options: {
 	};
 
 	const pageNamespace: PageExpectApi = {
-		text: async (page, selector, expected, waitOptions?: ExpectWaitOptions): Promise<void> => {
+		text: async (page, selector, expected, waitOptions?: PageWaitOptions): Promise<void> => {
 			const element = selectorExpression(selector);
 			await expectPageCondition({
 				assertion: 'page.text',
 				page,
 				condition: `(() => { const el = ${element}; return el !== null && (el.textContent ?? '').trim() === ${JSON.stringify(expected)}; })()`,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () => {
 					const actual = await readPageState(
 						page,
@@ -474,7 +489,7 @@ export function createExpectApi(options: {
 		bodyText: async (
 			page,
 			expectation: BodyTextExpectation,
-			waitOptions?: ExpectWaitOptions,
+			waitOptions?: PageWaitOptions,
 		): Promise<void> => {
 			const conditions: string[] = [];
 			const requirements: string[] = [];
@@ -503,6 +518,7 @@ export function createExpectApi(options: {
 				page,
 				condition: conditions.join(' && '),
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () =>
 					`expected the page body text to ${requirements.join(' and ')}, but it never did`,
 			});
@@ -512,7 +528,7 @@ export function createExpectApi(options: {
 			selector,
 			attributeName,
 			expected?: string | null,
-			waitOptions?: ExpectWaitOptions,
+			waitOptions?: PageWaitOptions,
 		): Promise<void> => {
 			const element = selectorExpression(selector);
 			const attributeValue = `${element}?.getAttribute(${JSON.stringify(attributeName)})`;
@@ -529,6 +545,7 @@ export function createExpectApi(options: {
 				page,
 				condition,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () => {
 					const actual = await readPageState(
 						page,
@@ -548,17 +565,18 @@ export function createExpectApi(options: {
 				},
 			});
 		},
-		exists: async (page, selector, waitOptions?: ExpectWaitOptions): Promise<void> => {
+		exists: async (page, selector, waitOptions?: PageWaitOptions): Promise<void> => {
 			await expectPageCondition({
 				assertion: 'page.exists',
 				page,
 				condition: `${selectorExpression(selector)} !== null`,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () =>
 					`expected an element matching '${selector}' to exist in the DOM, but none appeared`,
 			});
 		},
-		count: async (page, selector, expected, waitOptions?: ExpectWaitOptions): Promise<void> => {
+		count: async (page, selector, expected, waitOptions?: PageWaitOptions): Promise<void> => {
 			const driver = getPageDriver(page, 'expect.page.count');
 			if (!Number.isSafeInteger(expected) || expected < 0) {
 				failAssertion(
@@ -574,6 +592,7 @@ export function createExpectApi(options: {
 				page,
 				condition: `${countExpression} === ${expected}`,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () => {
 					const actual = await readPageState(page, countExpression);
 					const observed = typeof actual === 'number' ? actual : 'unknown';
@@ -581,13 +600,14 @@ export function createExpectApi(options: {
 				},
 			});
 		},
-		visible: async (page, selector, waitOptions?: ExpectWaitOptions): Promise<void> => {
+		visible: async (page, selector, waitOptions?: PageWaitOptions): Promise<void> => {
 			const element = selectorExpression(selector);
 			await expectPageCondition({
 				assertion: 'page.visible',
 				page,
 				condition: `(() => { const el = ${element}; if (el === null) return false; if (typeof el.checkVisibility === 'function') return el.checkVisibility(); return el.getClientRects().length > 0; })()`,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () => {
 					const exists = await readPageState(page, `${element} !== null`);
 					if (exists === false) {
@@ -601,7 +621,7 @@ export function createExpectApi(options: {
 			page,
 			selector,
 			styles,
-			waitOptions?: ExpectWaitOptions,
+			waitOptions?: PageWaitOptions,
 		): Promise<void> => {
 			const element = selectorExpression(selector);
 			const checks = Object.entries(styles)
@@ -621,6 +641,7 @@ export function createExpectApi(options: {
 				page,
 				condition: `(() => { if (${element} === null) return false; return ${checks.length === 0 ? 'true' : checks}; })()`,
 				timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+				afterReload: waitOptions?.afterReload,
 				describeFailure: async () => {
 					const actual = await readPageState(
 						page,
@@ -737,6 +758,33 @@ export function createExpectApi(options: {
 					}
 				}
 			}
+			if (expectation.openConnections !== undefined) {
+				await settleLatestInteraction(driver, {
+					quietMs: DEFAULT_SETTLE_QUIET_MS,
+					timeoutMs,
+				});
+				const filter =
+					typeof expectation.openConnections === 'number'
+						? {}
+						: expectation.openConnections;
+				const open = driver.record.connections.filter(
+					(connection) =>
+						connection.closedAt === null &&
+						connection.viteHmr !== true &&
+						(filter.kind === undefined || connection.kind === filter.kind) &&
+						(filter.url === undefined || connection.url.includes(filter.url)),
+				);
+				observed.openConnections = open.map(
+					(connection) => `${connection.kind} ${connection.url}`,
+				);
+				const mismatch = countMismatch(expectation.openConnections, open.length);
+				if (mismatch !== null) {
+					const shown = (observed.openConnections as string[]).slice(0, 5).join('; ');
+					mismatches.push(
+						`openConnections: ${mismatch}${shown === '' ? '' : ` (${shown})`}`,
+					);
+				}
+			}
 
 			if (mismatches.length > 0) {
 				failAssertion(
@@ -818,8 +866,32 @@ export function createExpectApi(options: {
 			.filter((artifactPath) => matched.has(artifactPath));
 	};
 
+	const expectInteraction = async (
+		interaction: InteractionReceipt,
+		expectation: InteractionExpectation,
+		waitOptions?: InteractionWaitOptions,
+	): Promise<void> => {
+		const { driver } = getInteractionWindow(interaction, 'expect.interaction');
+		const reaction = await settleInteraction(interaction, {
+			quietMs: waitOptions?.quietMs ?? DEFAULT_SETTLE_QUIET_MS,
+			timeoutMs: waitOptions?.timeoutMs ?? defaultTimeoutMs,
+		});
+		const mismatches = diffInteractionReaction(expectation, reaction);
+		if (mismatches.length > 0) {
+			failAssertion(
+				'interaction',
+				driver.record.environment,
+				null,
+				`the page's reaction to ${interaction.kind} ${interaction.id} did not match the expectation:\n  - ${mismatches.join('\n  - ')}`,
+				{ expected: expectation, observed: reaction },
+			);
+		}
+		passAssertion('interaction', driver.record.environment, null, expectation);
+	};
+
 	return {
 		edit: expectEdit,
+		interaction: expectInteraction,
 		page: pageNamespace,
 		html: {
 			contains: async (html: string, fragment: string): Promise<void> => {
@@ -1051,6 +1123,156 @@ export function createExpectApi(options: {
 			}) as ExpectApi['artifact']['json'],
 		},
 	};
+}
+
+/** Null when the actual count satisfies the expectation, else what was expected and seen. */
+export function countMismatch(expectation: CountExpectation, actual: number): string | null {
+	const bounds = typeof expectation === 'number' ? { exactly: expectation } : expectation;
+	const failed: string[] = [];
+	if (bounds.exactly !== undefined && actual !== bounds.exactly) {
+		failed.push(`exactly ${bounds.exactly}`);
+	}
+	if (bounds.atMost !== undefined && actual > bounds.atMost) {
+		failed.push(`at most ${bounds.atMost}`);
+	}
+	if (bounds.atLeast !== undefined && actual < bounds.atLeast) {
+		failed.push(`at least ${bounds.atLeast}`);
+	}
+	return failed.length === 0 ? null : `expected ${failed.join(' and ')}, observed ${actual}`;
+}
+
+function listShown(entries: string[]): string {
+	if (entries.length === 0) {
+		return '';
+	}
+	const shown = entries.slice(0, 5).join('; ');
+	return entries.length > 5 ? ` (${shown}; and ${entries.length - 5} more)` : ` (${shown})`;
+}
+
+function budgetMismatch(
+	label: string,
+	budget: { atMost: number },
+	observed: number | null,
+	whenMissing: string,
+): string | null {
+	if (observed === null) {
+		return `${label}: expected at most ${budget.atMost}, but ${whenMissing}`;
+	}
+	return observed > budget.atMost
+		? `${label}: expected at most ${budget.atMost}, observed ${observed}`
+		: null;
+}
+
+export function diffInteractionReaction(
+	expectation: InteractionExpectation,
+	reaction: InteractionReaction,
+): string[] {
+	const mismatches: string[] = [];
+	const describeRequest = (request: { method: string; url: string }): string =>
+		`${request.method} ${request.url}`;
+
+	if (
+		expectation.documentReplaced !== undefined &&
+		reaction.documentReplaced !== expectation.documentReplaced
+	) {
+		const loaded = reaction.navigations
+			.filter((navigation) => navigation.kind === 'document')
+			.map((navigation) => navigation.url);
+		mismatches.push(
+			`documentReplaced: expected ${expectation.documentReplaced}, observed ${reaction.documentReplaced}${listShown(loaded)}`,
+		);
+	}
+	if (expectation.navigations !== undefined) {
+		const mismatch = countMismatch(expectation.navigations, reaction.navigations.length);
+		if (mismatch !== null) {
+			const urls = reaction.navigations.map(
+				(navigation) => `${navigation.kind} ${navigation.url}`,
+			);
+			mismatches.push(`navigations: ${mismatch}${listShown(urls)}`);
+		}
+	}
+	if (expectation.requests !== undefined) {
+		const entries = Array.isArray(expectation.requests)
+			? expectation.requests
+			: [expectation.requests];
+		for (const entry of entries) {
+			const filter: RequestCountExpectation = typeof entry === 'number' ? {} : entry;
+			const matching = reaction.requests.filter(
+				(request) =>
+					(filter.url === undefined || request.url.includes(filter.url)) &&
+					(filter.method === undefined ||
+						request.method.toUpperCase() === filter.method.toUpperCase()),
+			);
+			const mismatch = countMismatch(entry, matching.length);
+			if (mismatch !== null) {
+				const scope = [
+					filter.method === undefined ? '' : ` ${filter.method.toUpperCase()}`,
+					filter.url === undefined ? '' : ` to '${filter.url}'`,
+				].join('');
+				mismatches.push(
+					`requests${scope}: ${mismatch}${listShown(matching.map(describeRequest))}`,
+				);
+			}
+		}
+	}
+	if (expectation.duplicateRequests !== undefined) {
+		const mismatch = countMismatch(
+			expectation.duplicateRequests,
+			reaction.duplicateRequests.length,
+		);
+		if (mismatch !== null) {
+			const duplicates = reaction.duplicateRequests.map(
+				(duplicate) => `${describeRequest(duplicate)} x${duplicate.count}`,
+			);
+			mismatches.push(`duplicateRequests: ${mismatch}${listShown(duplicates)}`);
+		}
+	}
+	if (expectation.layoutShift !== undefined) {
+		const mismatch = budgetMismatch(
+			'layoutShift',
+			expectation.layoutShift,
+			reaction.layoutShift,
+			'',
+		);
+		if (mismatch !== null) {
+			const sources = [...new Set(reaction.layoutShifts.flatMap((shift) => shift.sources))];
+			mismatches.push(`${mismatch}${listShown(sources)}`);
+		}
+	}
+	const paintMismatch =
+		expectation.nextPaintMs === undefined
+			? null
+			: budgetMismatch(
+					'nextPaintMs',
+					expectation.nextPaintMs,
+					reaction.nextPaintMs,
+					'no paint after the input was observed',
+				);
+	if (paintMismatch !== null) {
+		mismatches.push(paintMismatch);
+	}
+	const settleMismatch =
+		expectation.settledMs === undefined
+			? null
+			: budgetMismatch(
+					'settledMs',
+					expectation.settledMs,
+					reaction.settledMs,
+					`the page never stayed quiet for ${reaction.quietMs}ms`,
+				);
+	if (settleMismatch !== null) {
+		mismatches.push(settleMismatch);
+	}
+	if (expectation.longTasks !== undefined) {
+		const mismatch = countMismatch(expectation.longTasks, reaction.longTasks.length);
+		if (mismatch !== null) {
+			const tasks = reaction.longTasks.map(
+				(task) => `${task.durationMs}ms at +${task.atMs}ms`,
+			);
+			mismatches.push(`longTasks: ${mismatch}${listShown(tasks)}`);
+		}
+	}
+	return mismatches;
 }
 
 function describeArtifactList(build: BuildHandle): string {

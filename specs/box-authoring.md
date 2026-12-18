@@ -474,6 +474,8 @@ rejected as unpredictable: authors cannot guess method names, negation hides in
 Namespaces:
 
 - `expect.edit(change, expectation, wait?)` — the only edit/HMR assertion
+- `expect.interaction(interaction, expectation, wait?)` — the page's reaction
+  to one interaction, the same shape as `expect.edit` for page input
 - `expect.page.*` — DOM waits plus one declarative `outcome` check
 - `expect.build.*`, `expect.artifact.*` — build evidence
 - `expect.html.*`, `expect.response.*` — request evidence
@@ -647,6 +649,120 @@ await expect.page.outcome(page, { interactions: { drag: 1, scroll: 1 } });
 Every interaction lands in `pages[].interactions` under the driver witness with
 its selector and timestamp — an interaction that leaves no receipt evidence is
 not part of this surface.
+
+### `expect.interaction`
+
+Judging an app the way an impatient person does means asking what the page
+did after each press, not only whether the final DOM is right. Every page verb
+(`click`, `type`, `hover`, `press`, `drag`, `scroll`, and `reload`) returns the
+interaction it performed. `expect.interaction` takes that value and declares
+the reaction, exactly as `expect.edit` takes an edit:
+
+```ts
+const press = await page.click('#save');
+await expect.interaction(press, {
+	documentReplaced: false, // an in-page change, not a full reload
+	requests: { url: '/api/save', method: 'POST', exactly: 1 },
+	duplicateRequests: 0,
+	layoutShift: { atMost: 0.05 },
+	nextPaintMs: { atMost: 200 },
+	settledMs: { atMost: 1000 },
+	longTasks: 0,
+});
+
+// "opening this sends none to /api/jobs"
+const open = await page.click('[data-open-panel]');
+await expect.interaction(open, { requests: { url: '/api/jobs', exactly: 0 } });
+```
+
+Witness waits (bounded) until the page settles, then diffs the expectation
+against the recorded reaction and reports every mismatch at once. Vocabulary
+(identical to the receipt's `reaction` block):
+
+- `documentReplaced: boolean` — whether a new document loaded (a full reload
+  or a link to another page). In-page `pushState` and hash changes do not count.
+- `navigations` — main-frame navigations the interaction caused, in-page ones
+  included.
+- `requests` — requests that started in the interaction's window. A number is
+  an exact count; the object form filters by `url` (contains) and `method`;
+  a list applies every entry.
+- `duplicateRequests` — how many distinct method + URL pairs were requested
+  more than once.
+- `layoutShift: { atMost }` — the summed layout-shift score of shifts that
+  moved anything outside the pressed element. A shift whose sources include
+  both the pressed element and something outside it counts in full; the
+  browser does not split one shift's score between its sources.
+- `nextPaintMs: { atMost }` — from the first input event to the first paint
+  after the last input event of the interaction was handled. A reload has no
+  input events, so its value is null.
+- `settledMs: { atMost }` — from dispatch to the last DOM change or request
+  end before the page stayed quiet (no DOM change, no request start or end, no
+  ordinary request pending) for the quiet period, 500ms by default
+  (`{ quietMs }` in the wait options). Event streams and websockets stay open
+  by design and never block settling. Null means the page never settled
+  before the next interaction or the timeout.
+- `longTasks` — main-thread tasks of 50ms or longer during the reaction.
+
+Count fields share one form: a plain number means exactly; the object form
+combines `exactly`, `atMost`, and `atLeast`. Budget fields take `{ atMost }`.
+
+The reaction window opens when input dispatch starts (after the verb's
+actionability probe) and closes when the page settles or the next interaction
+starts. Requests are placed by the time the browser started them, not when
+the report arrived. When a box presses again before the page reacted to the
+previous press, requests the first press causes late land in the second
+press's window; settle each press with `expect.interaction` when attribution
+matters. Interactions never asserted still get a `reaction`, judged on what was
+recorded when the box ended.
+
+### Open connections
+
+Event streams and websockets the page opens land in `pages[].connections`
+with when each opened and closed. A document replacement closes them all.
+`expect.page.outcome` counts the ones still open, leaving out Vite's own HMR
+websocket; it first lets the page settle after the last interaction, because
+the browser reports a new stream after the page code that opened it ran:
+
+```ts
+for (let step = 0; step < 10; step++) {
+	await page.click('[data-next]');
+}
+await expect.page.outcome(page, {
+	openConnections: { kind: 'event-stream', url: '/api/events', atMost: 1 },
+});
+```
+
+### Persistence across reload
+
+Every DOM wait accepts `afterReload: true`: the page reloads first, then the
+wait runs. "The status survives a refresh" is one line:
+
+```ts
+await page.click('#save');
+await expect.page.text(page, '#status', 'saved');
+await expect.page.text(page, '#status', 'saved', { afterReload: true });
+```
+
+The reload is recorded as a `reload` interaction, and like every reload after
+the visit it counts in `navigations`.
+
+### Sweeping a page's controls
+
+`page.controls()` reads the page's accessibility tree and returns each
+interactive control with its role, accessible name, disabled state, and a
+selector the page verbs accept, so a box can visit every button on a page:
+
+```ts
+const buttons = await page.controls({ role: 'button' });
+for (const button of buttons.filter((control) => !control.disabled)) {
+	const press = await page.click(button.selector);
+	await expect.interaction(press, { documentReplaced: false });
+}
+```
+
+Without a role, it returns every interactive role (buttons, links, form
+fields, tabs, menu items, options, and similar). Each call is recorded on the
+timeline as `page controls listed` under the driver witness.
 
 Build and artifact assertions:
 

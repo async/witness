@@ -231,12 +231,12 @@ saw what, who backs the result, and who speaks against it.
 Witness ids form an open set. A future witness registers a new id without a
 schema change. The runtime attributes evidence to four witnesses today:
 
-| id         | who                                         | testifies to                                                                                                                                                                                                                                 |
-| ---------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pipeline` | the Vite server side                        | the `vite` block, `editOutcomes[]`, `builds[]`, `previews[]`, and server-side timeline events such as server starts, hot payloads, environment requests, and previews                                                                        |
-| `client`   | facts that originate inside the page        | `pages[].consoleMessages`, `pages[].pageErrors`, `pages[].trackedEvents`, and `pages[].snapshots[].html` (the DOM's own statement)                                                                                                           |
-| `driver`   | facts only observable from outside the page | `pages[].failedRequests`, `pages[].navigations`, `pages[].interactions` (every click/type/hover/press/drag/scroll the box performed; typed text is redacted by default and always for password fields), and `pages[].snapshots[].screenshot` |
-| `box`      | the investigator                            | `edits[]`, `assertions[]`, `captures[]`, `notes[]`, `measurements[]`, and the box lifecycle timeline events                                                                                                                                  |
+| id         | who                                         | testifies to                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pipeline` | the Vite server side                        | the `vite` block, `editOutcomes[]`, `builds[]`, `previews[]`, and server-side timeline events such as server starts, hot payloads, environment requests, and previews                                                                                                                                                                                                                                         |
+| `client`   | facts that originate inside the page        | `pages[].consoleMessages`, `pages[].pageErrors`, `pages[].trackedEvents`, `pages[].snapshots[].html` (the DOM's own statement), and the in-page half of each interaction's `reaction`: `nextPaintMs`, `settledMs` DOM quiet, `layoutShift`, and `longTasks`                                                                                                                                                   |
+| `driver`   | facts only observable from outside the page | `pages[].failedRequests`, `pages[].navigations` (each marked `document` or `same-document`), `pages[].connections` (event streams and websockets), `pages[].interactions` (every click/type/hover/press/drag/scroll/reload the box performed; typed text is redacted by default and always for password fields) with the request and navigation half of each `reaction`, and `pages[].snapshots[].screenshot` |
+| `box`      | the investigator                            | `edits[]`, `assertions[]`, `captures[]`, `notes[]`, `measurements[]`, and the box lifecycle timeline events                                                                                                                                                                                                                                                                                                   |
 
 The witness is whose facts they are, and the channel is how they reached us.
 Today the client witness testifies through the driver's CDP relay and the
@@ -307,6 +307,46 @@ Witness identity and verdicts are data, and color belongs to the renderer.
 The CLI paints verdicts green, red, dim, and yellow, while plain output
 carries the full meaning through stable greppable tokens such as `pipeline+`,
 `client!`, and `driver.`.
+
+## Interaction Reactions
+
+Each entry in `pages[].interactions` carries an `id` (`page-1:interaction-2`)
+and a `reaction` block: what the page did between the moment input dispatch
+started and the moment it settled or the next interaction started. An
+always-on recorder inside every document supplies the in-page facts (input
+events and the paint after them, DOM changes, layout shifts, long tasks); the
+driver supplies requests and navigations, placed by the time the browser says
+they happened.
+
+```json
+"reaction": {
+	"documentReplaced": false,
+	"navigations": [],
+	"requests": [{ "method": "POST", "url": "http://127.0.0.1:5173/api/save", "resourceType": "Fetch" }],
+	"duplicateRequests": [],
+	"layoutShift": 0,
+	"layoutShifts": [],
+	"nextPaintMs": 5.5,
+	"settledMs": 56,
+	"quietMs": 500,
+	"longTasks": []
+}
+```
+
+`reaction` is filled when `expect.interaction` settles the interaction, or at
+the end of the box for interactions never asserted. Null `nextPaintMs` means
+no paint after the input was observed (a reload has no input events);
+null `settledMs` means the page never stayed quiet for `quietMs` inside the
+window. The timeline records each one as `interaction reaction recorded`
+under the driver witness, and `expect.interaction` assertions are attributed
+to the driver.
+
+`pages[].navigations[].kind` is `document` when a new document loaded and
+`same-document` for `pushState` and hash changes. `pages[].connections` lists
+every event stream and websocket with `openedAt` and `closedAt` (null while
+open); Vite's own HMR websocket is marked `viteHmr: true`.
+
+All of these fields are additive under `asyncWitnessReceipt: 1`.
 
 ## Timeline
 
