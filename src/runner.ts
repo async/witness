@@ -2,6 +2,12 @@ import path from 'pathe';
 import type { FSWatcher, InlineConfig, ViteDevServer } from 'vite';
 import { createBrowserEvidence, missingBrowserCapabilityError } from './browser.ts';
 import type { WitnessBrowser, BrowserVisitOptions, PageHandle } from './browser.ts';
+import {
+	boundedTeardownStep,
+	boxStallReport,
+	DEFAULT_TEARDOWN_STEP_TIMEOUT_MS,
+	resolveBoxTimeoutMs,
+} from './box-watchdog.ts';
 import { runPipelineBuild } from './build.ts';
 import { discoverBoxes } from './discovery.ts';
 import { createEnvironmentRuntime } from './environments.ts';
@@ -137,6 +143,8 @@ async function runSingleBox(args: {
 	receiptPath: string;
 	boxIndex: number;
 	assertionTimeoutMs: number;
+	boxTimeoutMs: number;
+	teardownStepTimeoutMs: number;
 	fileSystem: WitnessFileSystem;
 	browser: WitnessBrowser | undefined;
 	headless: boolean;
@@ -148,6 +156,8 @@ async function runSingleBox(args: {
 		receiptPath,
 		boxIndex,
 		assertionTimeoutMs,
+		boxTimeoutMs,
+		teardownStepTimeoutMs,
 		fileSystem,
 		browser: browserCapability,
 		headless,
@@ -380,8 +390,23 @@ async function runSingleBox(args: {
 		exportName: discovered.exportName,
 	});
 	let status: 'passed' | 'failed' = 'passed';
+	let boxWatchdog: ReturnType<typeof setTimeout> | undefined;
 	try {
-		await definition.run(context);
+		await Promise.race([
+			definition.run(context),
+			new Promise<never>((_resolve, reject) => {
+				boxWatchdog = setTimeout(() => {
+					const message = boxStallReport(
+						definition.name,
+						recorder.timelineEvents,
+						`did not finish within ${boxTimeoutMs}ms`,
+					);
+					console.error(message);
+					browserCapability?.discardAll?.();
+					reject(new Error(message));
+				}, boxTimeoutMs);
+			}),
+		]);
 	} catch (error) {
 		status = 'failed';
 		recorder.error =
@@ -393,17 +418,33 @@ async function runSingleBox(args: {
 				: { message: String(error) };
 		recorder.timeline('box failed', { message: recorder.error.message });
 	} finally {
-		await mirrorWsUpdateEvidence(state, store);
+		clearTimeout(boxWatchdog);
+		const bounded = (step: string, work: () => Promise<unknown>): Promise<unknown> =>
+			boundedTeardownStep(work, teardownStepTimeoutMs, () => {
+				const message = boxStallReport(
+					definition.name,
+					recorder.timelineEvents,
+					`teardown step "${step}" did not finish within ${teardownStepTimeoutMs}ms`,
+				);
+				console.error(message);
+				recorder.timeline('teardown step stalled', {
+					step,
+					timeoutMs: teardownStepTimeoutMs,
+				});
+				browserCapability?.discardAll?.();
+			});
+		await bounded('mirror HMR evidence', () => mirrorWsUpdateEvidence(state, store));
 		// Close the browser before the servers so no page keeps requests
 		// in flight against a server that is tearing down.
-		await browserEvidence.closeAll();
+		await bounded('close browser pages', () => browserEvidence.closeAll());
 		for (const openPreview of openPreviews.splice(0)) {
-			await openPreview.close().catch(() => undefined);
+			await bounded('close preview', () => openPreview.close());
 		}
 		state.ws?.close();
 		if (state.server !== null) {
-			await waitForPendingDependencyScans(state.server, 10_000);
-			await state.server.close().catch(() => undefined);
+			const server = state.server;
+			await waitForPendingDependencyScans(server, 10_000);
+			await bounded('close dev server', () => server.close());
 			recorder.timeline('server closed', {});
 		}
 		// Restore after the server closes so restoration cannot trigger another
@@ -509,6 +550,9 @@ export async function runBoxes(options: RunBoxesOptions): Promise<RunBoxesResult
 				receiptPath,
 				boxIndex: index + 1,
 				assertionTimeoutMs: options.assertionTimeoutMs ?? DEFAULT_ASSERTION_TIMEOUT_MS,
+				boxTimeoutMs: resolveBoxTimeoutMs(options.boxTimeoutMs),
+				teardownStepTimeoutMs:
+					options.teardownStepTimeoutMs ?? DEFAULT_TEARDOWN_STEP_TIMEOUT_MS,
 				fileSystem,
 				browser: options.browser,
 				headless: options.headless ?? true,

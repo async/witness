@@ -19,7 +19,8 @@ const ENDPOINT_POLL_INTERVAL_MS = 150;
 type DenoChildLike = {
 	stderr: ReadableStream<Uint8Array>;
 	status: Promise<unknown>;
-	kill(): void;
+	pid?: number;
+	kill(signal?: BrowserKillSignal): void;
 };
 
 type DenoCommandLike = new (
@@ -48,7 +49,8 @@ type HostProcessLike = {
 type NodeChildLike = {
 	stderr: { on(event: 'data', listener: (chunk: { toString(): string }) => void): void } | null;
 	on(event: 'exit' | 'error', listener: () => void): void;
-	kill(): boolean;
+	pid?: number;
+	kill(signal?: BrowserKillSignal): boolean;
 };
 
 type NodeChildProcessLike = {
@@ -226,11 +228,57 @@ async function readTextFileIfPresent(filePath: string): Promise<string | null> {
 	}
 }
 
-type BrowserProcess = {
-	kill(): void;
+type BrowserKillSignal = 'SIGTERM' | 'SIGKILL';
+
+export type BrowserProcess = {
+	/** Absent when the runtime does not expose it; only used in messages. */
+	pid?: number;
+	/** Sends SIGTERM unless told otherwise. */
+	kill(signal?: BrowserKillSignal): void;
 	exited: Promise<void>;
 	onStderrText(listener: (text: string) => void): void;
 };
+
+/** How long a browser gets to exit on SIGTERM, and then on SIGKILL, before shutdown stops waiting. */
+export const BROWSER_EXIT_GRACE_MS = 5_000;
+
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(false), ms);
+		const settle = (): void => {
+			clearTimeout(timer);
+			resolve(true);
+		};
+		promise.then(settle, settle);
+	});
+}
+
+/**
+ * Ends a browser process without ever waiting forever: SIGTERM, then SIGKILL
+ * if it is still running after the grace period, then gives up on it so the
+ * run can finish. Resolves to how the process ended.
+ */
+export async function stopBrowserProcess(
+	child: Pick<BrowserProcess, 'pid' | 'kill' | 'exited'>,
+	options: { executable: string; graceMs?: number; log?(line: string): void },
+): Promise<'exited' | 'killed' | 'abandoned'> {
+	const graceMs = options.graceMs ?? BROWSER_EXIT_GRACE_MS;
+	const log = options.log ?? ((line: string) => console.error(line));
+	const pid = child.pid ?? '?';
+	child.kill();
+	if (await settlesWithin(child.exited, graceMs)) {
+		return 'exited';
+	}
+	log(
+		`witness: browser pid ${pid} (${options.executable}) ignored SIGTERM for ${graceMs}ms; sending SIGKILL.`,
+	);
+	child.kill('SIGKILL');
+	if (await settlesWithin(child.exited, graceMs)) {
+		return 'killed';
+	}
+	log(`witness: browser pid ${pid} did not exit after SIGKILL; abandoning it.`);
+	return 'abandoned';
+}
 
 function spawnWithDeno(
 	DenoCommand: DenoCommandLike,
@@ -254,9 +302,10 @@ function spawnWithDeno(
 		}
 	})().catch(() => undefined);
 	return {
-		kill: () => {
+		...(child.pid === undefined ? {} : { pid: child.pid }),
+		kill: (signal) => {
 			try {
-				child.kill();
+				child.kill(signal);
 			} catch {
 				// Already exited.
 			}
@@ -286,9 +335,10 @@ function spawnWithNode(
 		child.on('error', () => resolve());
 	});
 	return {
-		kill: () => {
+		...(child.pid === undefined ? {} : { pid: child.pid }),
+		kill: (signal) => {
 			try {
-				child.kill();
+				child.kill(signal);
 			} catch {
 				// Already exited.
 			}
@@ -492,9 +542,8 @@ export async function launchBrowserEndpoint(options: {
 
 	const child = spawnBrowserProcess(executable, args);
 	const performShutdown = async (): Promise<void> => {
-		child.kill();
-		await child.exited.catch(() => undefined);
-		await removeDirectory(profileDir);
+		await stopBrowserProcess(child, { executable });
+		await removeDirectory(profileDir).catch(() => undefined);
 		liveBrowserShutdowns.delete(shutdown);
 	};
 	// Memoized: concurrent callers (the session owner, the interrupt handler,

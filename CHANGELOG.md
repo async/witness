@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.0 - 2026-12-18
+
+### Added
+
+- Add a box watchdog: a box still running after `boxTimeoutMs` (default 240000, or the `WITNESS_BOX_TIMEOUT_MS` environment variable) fails with the last step it recorded and the host's open handles, instead of holding the run until CI cancels it.
+- Bound each teardown step (HMR evidence, closing pages, previews, the dev server) by `teardownStepTimeoutMs` (default 30000); a stalled step is reported on stderr and as a `teardown step stalled` timeline event, and the rest of teardown still runs.
+- Add `PageUnansweredError` and `WitnessBrowser.discardAll()`. The CDP adapter listens for renderer crashes and bounds page content reads and evaluations at 10 s; `expect.page` assertions report "the page stopped answering" instead of a plain mismatch, and a stalled box or teardown step drops the pooled browser so the next box gets a fresh one.
+- Add `initiatorStack` to each `pages[].networkRequests` entry: up to 12 script frames that started the request, async parents included.
+
+### Changed
+
+- Shutting down a browser sends SIGKILL when it ignores SIGTERM for 5 s, then stops waiting for it after another 5 s.
+- A screenshot brings its tab to the front first and fails after 10 s without a frame.
+- `click`, `hover` and `drag` scroll their target into view instantly and wait until its center is a finite point inside the viewport that the element itself (or a descendant) receives, so an overlay covering it no longer takes the click.
+
 ## 0.10.0 - 2026-12-18
 
 ### Added

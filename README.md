@@ -137,6 +137,12 @@ Protocol — no playwright dependency, no download at install time. Discovery or
 macOS, Linux, and Windows are all exercised in CI. When nothing is found, witness fails with
 the exact paths it checked.
 
+A run never hangs on a stuck box or browser. A box still running after 240 s (set
+`WITNESS_BOX_TIMEOUT_MS`, or `boxTimeoutMs` in `runBoxes`) fails with the last step it
+recorded and the host's open handles; each teardown step gets 30 s. A page that crashes or
+does not answer a read within 10 s fails the assertion as "the page stopped answering", and a
+browser that ignores SIGTERM for 5 s at shutdown gets SIGKILL.
+
 ## Docs
 
 - **[Specs](./specs/README.md)** — product direction and the source of truth

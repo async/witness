@@ -676,6 +676,14 @@ export type RunBoxesOptions = {
 	receiptDir?: string;
 	/** Default bounded wait used by `expect.*` assertions. */
 	assertionTimeoutMs?: number;
+	/**
+	 * A box still running after this long fails with the step it stopped at and
+	 * the host's open handles. Default: the `WITNESS_BOX_TIMEOUT_MS` environment
+	 * variable, else 240000.
+	 */
+	boxTimeoutMs?: number;
+	/** Bound on each teardown step (closing pages, previews, the dev server). Default 30000. */
+	teardownStepTimeoutMs?: number;
 	/** Host filesystem capability used for project edits and receipt writes. */
 	fileSystem: WitnessFileSystem;
 	/** Host browser automation capability used by visit() and page evidence. */

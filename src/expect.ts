@@ -1,6 +1,7 @@
 import {
 	getInteractionWindow,
 	getPageDriver,
+	PageUnansweredError,
 	settleInteraction,
 	settleLatestInteraction,
 	syncTrackedEvents,
@@ -434,7 +435,10 @@ export function createExpectApi(options: {
 		const driver = getPageDriver(page, 'expect.page');
 		try {
 			return await driver.page.evaluate(expression);
-		} catch {
+		} catch (error) {
+			if (error instanceof PageUnansweredError) {
+				throw error;
+			}
 			return undefined;
 		}
 	};
@@ -454,12 +458,19 @@ export function createExpectApi(options: {
 		}
 		try {
 			await driver.page.waitForExpression(condition, timeoutMs);
-		} catch {
+		} catch (waitError) {
+			const description =
+				waitError instanceof PageUnansweredError
+					? `the page stopped answering: ${waitError.message}`
+					: await describeFailure().catch(
+							(error: unknown) =>
+								`the page stopped answering: ${errorMessage(error)}`,
+						);
 			failAssertion(
 				assertion,
 				driver.record.environment,
 				null,
-				`${await describeFailure()} (page ${page.url}, waited ${timeoutMs}ms)`,
+				`${description} (page ${page.url}, waited ${timeoutMs}ms)`,
 			);
 		}
 		passAssertion(assertion, driver.record.environment, null);
