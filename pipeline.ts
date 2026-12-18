@@ -184,7 +184,6 @@ export default definePipeline({
 			},
 			env: {
 				GITHUB_TOKEN: env.secret('GITHUB_TOKEN'),
-				NODE_AUTH_TOKEN: env.secret('NPM_TOKEN'),
 			},
 			github: {
 				permissions: {

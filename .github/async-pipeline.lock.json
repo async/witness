@@ -3,8 +3,8 @@
   "generator": "@async/pipeline",
   "config": "pipeline.ts",
   "workflow": ".github/workflows/async-pipeline.yml",
-  "hash": "sha256:17a90972fea682c092e626294e35b6de3c38ad8c7d8871f413cf804e0e37c767",
-  "generatedAt": "2026-06-19T21:52:49.614Z",
+  "hash": "sha256:710909b5659c328b860fab3e42304fb2fd3b4ec8a675d890393b200eb17f0290",
+  "generatedAt": "2026-12-18T14:58:15.587Z",
   "actions": [
     {
       "id": "actions.checkout",
@@ -175,10 +175,6 @@
         "GITHUB_TOKEN": {
           "kind": "async-pipeline.env.secret",
           "name": "GITHUB_TOKEN"
-        },
-        "NODE_AUTH_TOKEN": {
-          "kind": "async-pipeline.env.secret",
-          "name": "NPM_TOKEN"
         }
       },
       "environment": {
