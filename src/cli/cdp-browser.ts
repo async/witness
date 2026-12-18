@@ -12,6 +12,7 @@ import type {
 	WitnessBrowserPage,
 	WitnessBrowserSession,
 } from '../browser.ts';
+import { PageUnansweredError } from '../browser.ts';
 import { createCdpConnection, openCdpSocket } from './cdp-client.ts';
 import type { CdpConnection, CdpSocket } from './cdp-client.ts';
 
@@ -34,6 +35,12 @@ const WAIT_SAFETY_TICK_MS = 100;
 const HOST_BACKSTOP_SLACK_MS = 500;
 /** Pause before re-evaluating after a navigation destroys the wait's context. */
 const CONTEXT_RETRY_PAUSE_MS = 20;
+/** Bound on a plain page read; a live page answers one in milliseconds. */
+export const PAGE_ANSWER_TIMEOUT_MS = 10_000;
+/** Bound on a screenshot capture producing its frame. */
+export const SCREENSHOT_TIMEOUT_MS = 10_000;
+/** Most initiator frames a request record keeps. */
+const INITIATOR_FRAME_LIMIT = 12;
 
 /** CDP Runtime.RemoteObject, reduced to the fields witness reads. */
 export type CdpRemoteObject = {
@@ -61,7 +68,44 @@ type NetworkRequestRecord = {
 	encodedDataLength: number | null;
 	failedReason: string | null;
 	initiatorType: string | null;
+	initiatorStack: string[] | null;
 };
+
+/** CDP Runtime.StackTrace, reduced to the fields witness reads. */
+export type CdpStackTrace = {
+	description?: string;
+	callFrames?: Array<{
+		functionName?: string;
+		url?: string;
+		lineNumber?: number;
+		columnNumber?: number;
+	}>;
+	parent?: CdpStackTrace;
+};
+
+/**
+ * The script frames that started a request, async parents included, as
+ * `name url:line:column` lines (1-based), so a receipt names the code behind
+ * each fetch. Async boundaries appear as `-- description --` lines.
+ */
+export function initiatorFrames(stack: CdpStackTrace | undefined): string[] | null {
+	const frames: string[] = [];
+	for (
+		let link = stack;
+		link !== undefined && frames.length < INITIATOR_FRAME_LIMIT;
+		link = link.parent
+	) {
+		if (link.description !== undefined && link.description !== '') {
+			frames.push(`-- ${link.description} --`);
+		}
+		for (const frame of link.callFrames ?? []) {
+			frames.push(
+				`${frame.functionName || '(anonymous)'} ${frame.url ?? ''}:${(frame.lineNumber ?? 0) + 1}:${(frame.columnNumber ?? 0) + 1}`,
+			);
+		}
+	}
+	return frames.length === 0 ? null : frames.slice(0, INITIATOR_FRAME_LIMIT);
+}
 
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
@@ -208,7 +252,10 @@ export async function waitForInPagePredicate(options: InPageWaitOptions): Promis
 				contextGone,
 			]);
 			outcome = await raceHostBackstop(pageAnswer, remainingMs + hostBackstopSlackMs);
-		} catch {
+		} catch (error) {
+			if (error instanceof PageUnansweredError) {
+				throw error;
+			}
 			// A rejected evaluate means the context died mid-wait too.
 			outcome = EXECUTION_CONTEXT_GONE;
 		} finally {
@@ -277,20 +324,29 @@ export function composePageContent(parts: { doctype: string | null; html: string
 /**
  * Actionability probe + click point in one page-side pass: the element must
  * exist, be rendered (non-empty rect, not display:none/visibility:hidden) and
- * not be disabled. Scrolls it into view so the returned viewport coordinates
- * are dispatchable.
+ * not be disabled. Scrolls it into view instantly (a smooth scroll would still
+ * be moving when the point is read), then requires a finite center inside the
+ * viewport that hit-tests to the element itself or a descendant, so an overlay
+ * covering it keeps the probe waiting instead of clicking the overlay.
  */
-function clickPointExpression(selector: string): string {
+export function clickPointExpression(selector: string): string {
 	return `(() => {
 	const element = document.querySelector(${JSON.stringify(selector)});
 	if (element === null) { return null; }
 	if (element.disabled === true) { return null; }
 	const style = getComputedStyle(element);
 	if (style.display === 'none' || style.visibility === 'hidden') { return null; }
-	element.scrollIntoView({ block: 'center', inline: 'center' });
+	element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
 	const rect = element.getBoundingClientRect();
-	if (rect.width <= 0 || rect.height <= 0) { return null; }
-	return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+	if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)
+		|| rect.width <= 0 || rect.height <= 0) { return null; }
+	const x = rect.left + rect.width / 2;
+	const y = rect.top + rect.height / 2;
+	if (!Number.isFinite(x) || !Number.isFinite(y)
+		|| x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) { return null; }
+	const receiver = document.elementFromPoint(x, y);
+	if (receiver === null || !element.contains(receiver)) { return null; }
+	return { x, y };
 })()`;
 }
 
@@ -472,17 +528,68 @@ type CdpPageWiring = {
 	browserConnection: CdpConnection;
 	targetId: string;
 	writeBinaryFile(filePath: string, bytes: Uint8Array): Promise<void>;
+	pageAnswerTimeoutMs: number;
+	screenshotTimeoutMs: number;
 };
+
+/** Races `work` against a timer that rejects with `timeoutError()`. */
+async function withinMs<T>(work: Promise<T>, ms: number, timeoutError: () => Error): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			work,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => reject(timeoutError()), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage> {
 	const { pageConnection, browserConnection, targetId, writeBinaryFile } = wiring;
 
-	// The three domain enables are independent commands; issue them together.
+	// The domain enables are independent commands; issue them together.
+	// Inspector delivers targetCrashed.
 	await Promise.all([
 		pageConnection.send('Page.enable'),
 		pageConnection.send('Runtime.enable'),
 		pageConnection.send('Network.enable'),
+		pageConnection.send('Inspector.enable'),
 	]);
+
+	// A crashed renderer never answers, so every call waiting on it would hang.
+	let crashed: PageUnansweredError | null = null;
+	const crashListeners = new Set<(error: PageUnansweredError) => void>();
+	pageConnection.on('Inspector.targetCrashed', () => {
+		crashed ??= new PageUnansweredError("the page's renderer process crashed");
+		for (const listener of crashListeners) {
+			listener(crashed);
+		}
+	});
+	const answeredUnlessCrashed = <T>(call: Promise<T>): Promise<T> => {
+		if (crashed !== null) {
+			// The call may still settle later; absorb it.
+			call.catch(() => undefined);
+			return Promise.reject(crashed);
+		}
+		let onCrash: ((error: PageUnansweredError) => void) | undefined;
+		const crash = new Promise<never>((_resolve, reject) => {
+			onCrash = reject;
+			crashListeners.add(onCrash);
+		});
+		return Promise.race([call, crash]).finally(() => crashListeners.delete(onCrash!));
+	};
+	const answeredWithin = <T>(call: Promise<T>, what: string): Promise<T> =>
+		withinMs(
+			answeredUnlessCrashed(call),
+			wiring.pageAnswerTimeoutMs,
+			() =>
+				new PageUnansweredError(
+					`the page did not answer ${what} within ${wiring.pageAnswerTimeoutMs}ms: its main thread is busy or its renderer hung`,
+				),
+		);
 	// CDP defines a page target's main frame id as the target id itself, so
 	// the Page.getFrameTree round-trip is unnecessary.
 	const mainFrameId = targetId;
@@ -545,11 +652,13 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 	};
 
 	const evaluateExpression = async (expression: string): Promise<unknown> => {
-		const evaluation = await pageConnection.send('Runtime.evaluate', {
-			expression,
-			returnByValue: true,
-			awaitPromise: true,
-		});
+		const evaluation = await answeredUnlessCrashed(
+			pageConnection.send('Runtime.evaluate', {
+				expression,
+				returnByValue: true,
+				awaitPromise: true,
+			}),
+		);
 		const exceptionDetails = evaluation.exceptionDetails as CdpExceptionDetails | undefined;
 		if (exceptionDetails !== undefined) {
 			throw new Error(pageExceptionMessage(exceptionDetails));
@@ -595,7 +704,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 	pageConnection.on('Network.requestWillBeSent', (params) => {
 		const requestId = params.requestId as string;
 		const request = params.request as { url?: string; method?: string } | undefined;
-		const initiator = params.initiator as { type?: string } | undefined;
+		const initiator = params.initiator as { type?: string; stack?: CdpStackTrace } | undefined;
 		inflightRequests.set(requestId, {
 			url: request?.url ?? '',
 			method: request?.method ?? 'GET',
@@ -608,6 +717,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 			encodedDataLength: null,
 			failedReason: null,
 			initiatorType: initiator?.type ?? null,
+			initiatorStack: initiatorFrames(initiator?.stack),
 		});
 	});
 	pageConnection.on('Network.responseReceived', (params) => {
@@ -742,19 +852,33 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 			await pageConnection.send('Page.addScriptToEvaluateOnNewDocument', { source });
 		},
 		content: async () => {
-			const parts = await evaluateExpression(PAGE_CONTENT_EXPRESSION);
+			const parts = await answeredWithin(
+				evaluateExpression(PAGE_CONTENT_EXPRESSION),
+				'a content read',
+			);
 			return composePageContent(parts as { doctype: string | null; html: string });
 		},
 		screenshot: async (filePath) => {
+			// A background tab produces no frame, so capture would wait forever.
+			await answeredUnlessCrashed(pageConnection.send('Page.bringToFront'));
 			// optimizeForSpeed picks the fast PNG codec; its partial-alpha quirk
 			// is irrelevant for opaque pages, and the artifact stays a .png.
-			const capture = await pageConnection.send('Page.captureScreenshot', {
-				format: 'png',
-				optimizeForSpeed: true,
-			});
+			const capture = await withinMs(
+				answeredUnlessCrashed(
+					pageConnection.send('Page.captureScreenshot', {
+						format: 'png',
+						optimizeForSpeed: true,
+					}),
+				),
+				wiring.screenshotTimeoutMs,
+				() =>
+					new Error(
+						`Page.captureScreenshot produced no frame within ${wiring.screenshotTimeoutMs}ms.`,
+					),
+			);
 			await writeBinaryFile(filePath, decodeBase64(capture.data as string));
 		},
-		evaluate: (expression) => evaluateExpression(expression),
+		evaluate: (expression) => answeredWithin(evaluateExpression(expression), 'an evaluation'),
 		waitForExpression: async (expression, timeoutMs) => {
 			await waitForInPagePredicate({
 				predicateExpression: `!!(${expression})`,
@@ -793,7 +917,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				...mouseEvent,
 				type: 'mouseReleased',
 			});
-			await Promise.all([pressed, released]);
+			await answeredUnlessCrashed(Promise.all([pressed, released]));
 			return { dispatchedAt };
 		},
 		type: async (selector, text, options, timeoutMs) => {
@@ -1078,6 +1202,15 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				const details = (params.exceptionDetails ?? {}) as CdpExceptionDetails;
 				listener({ message: pageExceptionMessage(details) });
 			});
+			const reportCrash = (error: PageUnansweredError): void => {
+				crashListeners.delete(reportCrash);
+				listener({ message: error.message });
+			};
+			if (crashed !== null) {
+				reportCrash(crashed);
+			} else {
+				crashListeners.add(reportCrash);
+			}
 		},
 		onRequestFailed: (listener) => {
 			pageConnection.on('Network.loadingFailed', (params) => {
@@ -1172,6 +1305,10 @@ export type ConnectCdpBrowserOptions = {
 	onConnectionLost?(): void;
 	/** Injectable transport for unit tests; defaults to the real WebSocket. */
 	openSocket?(url: string): Promise<CdpSocket>;
+	/** Bound on a page content read or evaluation. Default `PAGE_ANSWER_TIMEOUT_MS`. */
+	pageAnswerTimeoutMs?: number;
+	/** Bound on a screenshot capture. Default `SCREENSHOT_TIMEOUT_MS`. */
+	screenshotTimeoutMs?: number;
 };
 
 export async function connectCdpBrowser(
@@ -1207,6 +1344,8 @@ export async function connectCdpBrowser(
 					browserConnection,
 					targetId,
 					writeBinaryFile: endpoint.writeBinaryFile,
+					pageAnswerTimeoutMs: options.pageAnswerTimeoutMs ?? PAGE_ANSWER_TIMEOUT_MS,
+					screenshotTimeoutMs: options.screenshotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
 				});
 			},
 			close: async () => {

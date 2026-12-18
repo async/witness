@@ -87,6 +87,11 @@ export function createHostBrowser(options: CreateHostBrowserOptions = {}): Witne
 
 	return {
 		name: 'chromium',
+		discardAll: (): void => {
+			for (const entry of pool.values()) {
+				entry.health.isDead = true;
+			}
+		},
 		launch: async (launchOptions: BrowserLaunchOptions): Promise<WitnessBrowserSession> => {
 			const entry = await acquireLiveEntry(launchOptions.headless);
 			try {

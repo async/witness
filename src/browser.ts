@@ -28,7 +28,22 @@ export type WitnessBrowser = {
 	/** Driver/browser family name recorded in receipts, e.g. 'chromium'. */
 	readonly name: string;
 	launch(options: BrowserLaunchOptions): Promise<WitnessBrowserSession>;
+	/**
+	 * Marks every pooled browser unusable so the next launch starts a fresh
+	 * one. The runner calls it when a box or a teardown step stalls, because
+	 * the browser it was talking to may be the reason.
+	 */
+	discardAll?(): void;
 };
+
+/**
+ * The page could not answer: its renderer crashed, or its main thread did not
+ * reply within the adapter's bound. Assertions report it instead of treating
+ * it as "the condition is not true yet".
+ */
+export class PageUnansweredError extends Error {
+	override readonly name = 'PageUnansweredError';
+}
 
 export type BrowserLaunchOptions = {
 	headless: boolean;
@@ -89,6 +104,8 @@ export type BrowserNetworkRequest = {
 	readonly encodedDataLength: number | null;
 	readonly failedReason: string | null;
 	readonly initiatorType: string | null;
+	/** Script frames that started the request, async parents included (at most 12). */
+	readonly initiatorStack: readonly string[] | null;
 };
 
 /** When an input verb started dispatching, after its actionability probe resolved. */

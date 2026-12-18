@@ -6,6 +6,7 @@ export { createFileSystem } from './filesystem.ts';
 export { restorePendingEdits, runBoxes } from './runner.ts';
 export { WitnessAssertionError } from './expect.ts';
 export { WitnessTimeoutError } from './evidence.ts';
+export { PageUnansweredError } from './browser.ts';
 export type {
 	FileSystemDirectoryEntry,
 	WitnessFileSystem,

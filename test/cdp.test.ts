@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'vitest';
-import type { BrowserRequestActivity, WitnessBrowserSession } from '../src/browser.ts';
+import { PageUnansweredError } from '../src/browser.ts';
+import type {
+	BrowserNetworkRequest,
+	BrowserRequestActivity,
+	WitnessBrowserSession,
+} from '../src/browser.ts';
+import { stopBrowserProcess } from '../src/cli/browser-launch.ts';
 import {
 	discoverBrowserExecutable,
 	knownBrowserExecutables,
@@ -8,9 +14,13 @@ import {
 import { createHostBrowser } from '../src/cli/browser-host.ts';
 import {
 	buildInPageWaitExpression,
+	clickPointExpression,
 	composePageContent,
 	connectCdpBrowser,
 	consoleArgumentText,
+	initiatorFrames,
+	PAGE_ANSWER_TIMEOUT_MS,
+	SCREENSHOT_TIMEOUT_MS,
 	WAIT_TIMED_OUT_SENTINEL,
 	waitForInPagePredicate,
 } from '../src/cli/cdp-browser.ts';
@@ -1457,5 +1467,400 @@ describe('host browser pool', () => {
 		);
 		// Exactly one retry: no third process is ever spawned.
 		expect(processes).toHaveLength(2);
+	});
+
+	test('discardAll makes the next launch start a fresh browser', async () => {
+		const { processes, hooks } = createPoolHarness();
+		const browser = createHostBrowser(hooks);
+
+		await browser.launch({ headless: true });
+		browser.discardAll!();
+		await browser.launch({ headless: true });
+
+		expect(processes).toHaveLength(2);
+		expect(processes[0]!.shutdownCount()).toBe(1);
+	});
+});
+
+describe('browser process shutdown', () => {
+	function fakeProcess(exitsOn: ReadonlyArray<'SIGTERM' | 'SIGKILL'>) {
+		const signals: string[] = [];
+		let markExited = (): void => undefined;
+		const exited = new Promise<void>((resolve) => {
+			markExited = resolve;
+		});
+		return {
+			signals,
+			child: {
+				pid: 4242,
+				exited,
+				kill: (signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM') => {
+					signals.push(signal);
+					if (exitsOn.includes(signal)) {
+						markExited();
+					}
+				},
+			},
+		};
+	}
+
+	test('a browser that exits on SIGTERM gets nothing more', async () => {
+		const { child, signals } = fakeProcess(['SIGTERM']);
+		const log: string[] = [];
+
+		const outcome = await stopBrowserProcess(child, {
+			executable: 'chrome',
+			graceMs: 20,
+			log: (line) => log.push(line),
+		});
+
+		expect(outcome).toBe('exited');
+		expect(signals).toEqual(['SIGTERM']);
+		expect(log).toEqual([]);
+	});
+
+	test('a browser that ignores SIGTERM gets SIGKILL after the grace period', async () => {
+		const { child, signals } = fakeProcess(['SIGKILL']);
+		const log: string[] = [];
+
+		const outcome = await stopBrowserProcess(child, {
+			executable: 'chrome',
+			graceMs: 20,
+			log: (line) => log.push(line),
+		});
+
+		expect(outcome).toBe('killed');
+		expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+		expect(log).toEqual([
+			'witness: browser pid 4242 (chrome) ignored SIGTERM for 20ms; sending SIGKILL.',
+		]);
+	});
+
+	test('a browser that survives SIGKILL is abandoned instead of awaited forever', async () => {
+		const { child, signals } = fakeProcess([]);
+		const log: string[] = [];
+
+		const outcome = await stopBrowserProcess(child, {
+			executable: 'chrome',
+			graceMs: 20,
+			log: (line) => log.push(line),
+		});
+
+		expect(outcome).toBe('abandoned');
+		expect(signals).toEqual(['SIGTERM', 'SIGKILL']);
+		expect(log.at(-1)).toBe(
+			'witness: browser pid 4242 did not exit after SIGKILL; abandoning it.',
+		);
+	});
+});
+
+/**
+ * A page whose listed CDP methods never answer; everything else answers at
+ * once. `deliverPageEvent` pushes an event into the page session.
+ */
+function createHangingPageHarness(hanging: ReadonlySet<string>) {
+	const sent: SentMessage[] = [];
+	const messageListeners: Array<(data: string) => void> = [];
+	const deliver = (frame: Record<string, unknown>): void => {
+		const text = JSON.stringify(frame);
+		for (const listener of messageListeners) {
+			listener(text);
+		}
+	};
+	const respond = (message: SentMessage): Record<string, unknown> => {
+		if (message.method === 'Target.createBrowserContext') {
+			return { browserContextId: 'context-1' };
+		}
+		if (message.method === 'Target.createTarget') {
+			return { targetId: 'target-1' };
+		}
+		if (message.method === 'Target.attachToTarget') {
+			return { sessionId: 'session-1' };
+		}
+		if (message.method === 'Page.captureScreenshot') {
+			return { data: btoa('png') };
+		}
+		return {};
+	};
+	const socket: CdpSocket = {
+		send: (data) => {
+			const message = JSON.parse(data) as SentMessage;
+			sent.push(message);
+			if (hanging.has(message.method)) {
+				return;
+			}
+			queueMicrotask(() => deliver({ id: message.id, result: respond(message) }));
+		},
+		close: () => undefined,
+		onMessage: (listener) => {
+			messageListeners.push(listener);
+		},
+		onClose: () => undefined,
+	};
+	const deliverPageEvent = (method: string, params: Record<string, unknown> = {}): void => {
+		deliver({ sessionId: 'session-1', method, params });
+	};
+	return { socket, sent, deliverPageEvent };
+}
+
+async function openHangingPage(
+	harness: ReturnType<typeof createHangingPageHarness>,
+	options: { pageAnswerTimeoutMs?: number; screenshotTimeoutMs?: number } = {},
+) {
+	const { endpoint } = createFakeEndpoint();
+	const connection = await connectCdpBrowser(endpoint, {
+		openSocket: () => Promise.resolve(harness.socket),
+		...options,
+	});
+	const session = await connection.createContextSession();
+	return session.newPage();
+}
+
+describe('unanswered page', () => {
+	test('an evaluation the page never answers fails with PageUnansweredError at the bound', async () => {
+		const harness = createHangingPageHarness(new Set(['Runtime.evaluate']));
+		const page = await openHangingPage(harness, { pageAnswerTimeoutMs: 30 });
+
+		const evaluation = page.evaluate('document.title');
+		await expect(evaluation).rejects.toBeInstanceOf(PageUnansweredError);
+		await expect(evaluation).rejects.toThrow(
+			'the page did not answer an evaluation within 30ms',
+		);
+		await expect(page.content()).rejects.toThrow(
+			'the page did not answer a content read within 30ms',
+		);
+	});
+
+	test('the page enables the Inspector domain so a renderer crash is heard', async () => {
+		const harness = createHangingPageHarness(new Set());
+		await openHangingPage(harness);
+
+		expect(harness.sent.map((message) => message.method)).toContain('Inspector.enable');
+	});
+
+	test('a renderer crash fails pending and later calls at once and reports a page error', async () => {
+		const harness = createHangingPageHarness(new Set(['Runtime.evaluate']));
+		const page = await openHangingPage(harness, { pageAnswerTimeoutMs: 60_000 });
+		const pageErrors: string[] = [];
+		page.onPageError((error) => pageErrors.push(error.message));
+
+		const pending = page.evaluate('document.title');
+		const waiting = page.waitForExpression('false', 60_000);
+		harness.deliverPageEvent('Inspector.targetCrashed');
+
+		await expect(pending).rejects.toThrow("the page's renderer process crashed");
+		await expect(waiting).rejects.toBeInstanceOf(PageUnansweredError);
+		await expect(page.evaluate('1')).rejects.toBeInstanceOf(PageUnansweredError);
+		expect(pageErrors).toEqual(["the page's renderer process crashed"]);
+	});
+
+	test('an in-page wait passes PageUnansweredError on instead of retrying until its deadline', async () => {
+		let evaluateCalls = 0;
+		const started = Date.now();
+		await expect(
+			waitForInPagePredicate({
+				predicateExpression: 'true',
+				timeoutMs: 5_000,
+				describeTimeout: () => 'wait timed out',
+				evaluateExpression: () => {
+					evaluateCalls++;
+					return Promise.reject(new PageUnansweredError('renderer gone'));
+				},
+			}),
+		).rejects.toThrow('renderer gone');
+		expect(evaluateCalls).toBe(1);
+		expect(Date.now() - started).toBeLessThan(1_000);
+	});
+});
+
+describe('screenshot', () => {
+	test('brings the tab to the front before capturing', async () => {
+		const harness = createHangingPageHarness(new Set());
+		const page = await openHangingPage(harness);
+
+		await page.screenshot('/unused.png');
+
+		const methods = harness.sent.map((message) => message.method);
+		const front = methods.indexOf('Page.bringToFront');
+		expect(front).toBeGreaterThanOrEqual(0);
+		expect(front).toBeLessThan(methods.indexOf('Page.captureScreenshot'));
+	});
+
+	test('a capture that produces no frame fails at the bound', async () => {
+		const harness = createHangingPageHarness(new Set(['Page.captureScreenshot']));
+		const page = await openHangingPage(harness, { screenshotTimeoutMs: 30 });
+
+		await expect(page.screenshot('/unused.png')).rejects.toThrow(
+			'Page.captureScreenshot produced no frame within 30ms.',
+		);
+	});
+
+	test('the default bound is 10 seconds', () => {
+		expect(SCREENSHOT_TIMEOUT_MS).toBe(10_000);
+		expect(PAGE_ANSWER_TIMEOUT_MS).toBe(10_000);
+	});
+});
+
+type FakeRect = { left: number; top: number; width: number; height: number };
+
+/**
+ * Runs the click-point probe against a one-element fake document: `receiver`
+ * is what elementFromPoint returns (the element, a child, or an overlay).
+ */
+function runClickPoint(options: {
+	rect: FakeRect;
+	receiver: 'element' | 'child' | 'overlay' | 'none';
+	viewport?: { width: number; height: number };
+}) {
+	const scrollCalls: unknown[] = [];
+	const child = {};
+	const overlay = {};
+	const element = {
+		disabled: false,
+		scrollIntoView: (arg: unknown) => scrollCalls.push(arg),
+		getBoundingClientRect: () => options.rect,
+		contains: (node: unknown) => node === element || node === child,
+	};
+	const receivers = { element, child, overlay, none: null };
+	const fakeDocument = {
+		querySelector: () => element,
+		elementFromPoint: () => receivers[options.receiver],
+	};
+	const viewport = options.viewport ?? { width: 800, height: 600 };
+	const run = new Function(
+		'document',
+		'getComputedStyle',
+		'innerWidth',
+		'innerHeight',
+		`return ${clickPointExpression('#target')};`,
+	) as (...args: unknown[]) => { x: number; y: number } | null;
+	const point = run(
+		fakeDocument,
+		() => ({ display: 'block', visibility: 'visible' }),
+		viewport.width,
+		viewport.height,
+	);
+	return { point, scrollCalls };
+}
+
+describe('click point', () => {
+	const inView = { left: 100, top: 100, width: 40, height: 20 };
+
+	test('returns the center when the element itself receives the point, after an instant scroll', () => {
+		const { point, scrollCalls } = runClickPoint({ rect: inView, receiver: 'element' });
+
+		expect(point).toEqual({ x: 120, y: 110 });
+		expect(scrollCalls).toEqual([{ behavior: 'instant', block: 'center', inline: 'center' }]);
+	});
+
+	test('a descendant receiving the point still counts as the element', () => {
+		expect(runClickPoint({ rect: inView, receiver: 'child' }).point).toEqual({
+			x: 120,
+			y: 110,
+		});
+	});
+
+	test('an overlay covering the center keeps the probe waiting', () => {
+		expect(runClickPoint({ rect: inView, receiver: 'overlay' }).point).toBeNull();
+		expect(runClickPoint({ rect: inView, receiver: 'none' }).point).toBeNull();
+	});
+
+	test('a center outside the viewport keeps the probe waiting', () => {
+		const below = { left: 100, top: 700, width: 40, height: 20 };
+		const left = { left: -100, top: 100, width: 40, height: 20 };
+
+		expect(runClickPoint({ rect: below, receiver: 'element' }).point).toBeNull();
+		expect(runClickPoint({ rect: left, receiver: 'element' }).point).toBeNull();
+	});
+
+	test('a non-finite rect keeps the probe waiting', () => {
+		const broken = { left: Number.NaN, top: 100, width: 40, height: 20 };
+
+		expect(runClickPoint({ rect: broken, receiver: 'element' }).point).toBeNull();
+	});
+});
+
+describe('request initiator frames', () => {
+	test('frames come from the stack and its async parents, 1-based, capped at 12', () => {
+		const frames = initiatorFrames({
+			callFrames: [
+				{
+					functionName: 'load',
+					url: 'http://app.test/main.js',
+					lineNumber: 9,
+					columnNumber: 4,
+				},
+			],
+			parent: {
+				description: 'await',
+				callFrames: [
+					{
+						functionName: '',
+						url: 'http://app.test/boot.js',
+						lineNumber: 0,
+						columnNumber: 0,
+					},
+				],
+			},
+		});
+
+		expect(frames).toEqual([
+			'load http://app.test/main.js:10:5',
+			'-- await --',
+			'(anonymous) http://app.test/boot.js:1:1',
+		]);
+
+		const deep = initiatorFrames({
+			callFrames: Array.from({ length: 20 }, (_, index) => ({
+				functionName: `f${index}`,
+				url: 'http://app.test/a.js',
+				lineNumber: index,
+				columnNumber: 0,
+			})),
+		});
+		expect(deep).toHaveLength(12);
+		expect(initiatorFrames(undefined)).toBeNull();
+		expect(initiatorFrames({ callFrames: [] })).toBeNull();
+	});
+
+	test('a finished request record carries initiatorStack', async () => {
+		const harness = createHangingPageHarness(new Set());
+		const page = await openHangingPage(harness);
+		const requests: BrowserNetworkRequest[] = [];
+		page.onNetworkRequest((request) => requests.push(request));
+
+		harness.deliverPageEvent('Network.requestWillBeSent', {
+			requestId: 'r1',
+			type: 'Fetch',
+			request: { url: 'http://app.test/api', method: 'GET' },
+			timestamp: 1,
+			initiator: {
+				type: 'script',
+				stack: {
+					callFrames: [
+						{
+							functionName: 'save',
+							url: 'http://app.test/app.js',
+							lineNumber: 2,
+							columnNumber: 7,
+						},
+					],
+				},
+			},
+		});
+		harness.deliverPageEvent('Network.loadingFinished', { requestId: 'r1', timestamp: 2 });
+		harness.deliverPageEvent('Network.requestWillBeSent', {
+			requestId: 'r2',
+			type: 'Document',
+			request: { url: 'http://app.test/', method: 'GET' },
+			timestamp: 3,
+			initiator: { type: 'other' },
+		});
+		harness.deliverPageEvent('Network.loadingFinished', { requestId: 'r2', timestamp: 4 });
+
+		expect(requests.map((request) => request.initiatorStack)).toEqual([
+			['save http://app.test/app.js:3:8'],
+			null,
+		]);
 	});
 });
