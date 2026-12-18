@@ -129,6 +129,8 @@ const TIMELINE_WITNESSES: Record<string, WitnessId> = {
 	'page press': 'driver',
 	'page drag': 'driver',
 	'page scroll': 'driver',
+	'page controls listed': 'driver',
+	'interaction reaction recorded': 'driver',
 	'network failure captured': 'driver',
 	'screenshot captured': 'driver',
 	'screenshot failed': 'driver',
@@ -158,12 +160,16 @@ export function witnessForTimelineType(type: string): WitnessId {
 
 /**
  * The witness whose testimony an assertion examined. `expect.page.*` reads
- * client testimony; `expect.edit`, artifact, build, and response assertions
- * read pipeline testimony.
+ * client testimony; `expect.interaction` reads the driver's record of each
+ * interaction; `expect.edit`, artifact, build, and response assertions read
+ * pipeline testimony.
  */
 export function witnessForAssertion(assertionName: string): WitnessId {
 	if (assertionName.startsWith('page.')) {
 		return 'client';
+	}
+	if (assertionName === 'interaction') {
+		return 'driver';
 	}
 	return 'pipeline';
 }

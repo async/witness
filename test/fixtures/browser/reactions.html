@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Witness reactions fixture</title>
+		<style>
+			#status {
+				width: 320px;
+				height: 24px;
+				overflow: hidden;
+			}
+			#banner {
+				height: 120px;
+			}
+		</style>
+	</head>
+	<body>
+		<div id="status">idle</div>
+		<div id="banner-slot"></div>
+		<p id="content">Content below the banner slot.</p>
+		<div id="controls">
+			<button id="save">Save</button>
+			<button id="save-twice">Save twice</button>
+			<button id="push-nav">Next step</button>
+			<button id="slow-work">Slow work</button>
+			<button id="open-stream">Open stream</button>
+			<button id="persist">Persist</button>
+			<button id="shift">Show banner</button>
+			<button id="disabled-control" disabled>Disabled</button>
+			<a id="reload-link" href="/reactions.html?reloaded=1">Reload the page</a>
+		</div>
+		<script type="module" src="/src/reactions.ts"></script>
+	</body>
+</html>

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import type { WitnessBrowserSession } from '../src/browser.ts';
+import type { BrowserRequestActivity, WitnessBrowserSession } from '../src/browser.ts';
 import {
 	discoverBrowserExecutable,
 	knownBrowserExecutables,
@@ -935,8 +935,111 @@ function createStalledDispatchHarness(options?: { probeValue?: unknown }) {
 			deliver({ id: dispatch.id, result: {} });
 		}
 	};
-	return { socket, sent, stalledDispatches, nextSend, releaseStalledDispatches };
+	const deliverPageEvent = (method: string, params: Record<string, unknown>): void => {
+		deliver({ sessionId: 'session-1', method, params });
+	};
+	return {
+		socket,
+		sent,
+		stalledDispatches,
+		nextSend,
+		releaseStalledDispatches,
+		deliverPageEvent,
+	};
 }
+
+describe('page activity reporting', () => {
+	test('request starts and finishes carry the browser wall-clock time, not arrival time', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+		const activity: BrowserRequestActivity[] = [];
+		page.onRequestActivity((entry) => activity.push(entry));
+
+		harness.deliverPageEvent('Network.requestWillBeSent', {
+			requestId: 'r1',
+			type: 'EventSource',
+			request: { url: 'http://app.test/api/events', method: 'GET' },
+			timestamp: 100,
+			wallTime: 1_700_000_000,
+		});
+		harness.deliverPageEvent('Network.loadingFinished', { requestId: 'r1', timestamp: 100.25 });
+
+		expect(activity).toEqual([
+			{
+				phase: 'started',
+				requestId: 'r1',
+				url: 'http://app.test/api/events',
+				method: 'GET',
+				resourceType: 'EventSource',
+				at: 1_700_000_000_000,
+			},
+			expect.objectContaining({ phase: 'finished', requestId: 'r1', at: 1_700_000_000_250 }),
+		]);
+	});
+
+	test("a websocket reports its URL and subprotocol, which marks Vite's HMR socket", async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+		const activity: BrowserRequestActivity[] = [];
+		page.onRequestActivity((entry) => activity.push(entry));
+
+		harness.deliverPageEvent('Network.webSocketCreated', {
+			requestId: 'ws1',
+			url: 'ws://app.test/?token=abc',
+		});
+		harness.deliverPageEvent('Network.webSocketWillSendHandshakeRequest', {
+			requestId: 'ws1',
+			timestamp: 5,
+			wallTime: 1_700_000_000,
+			request: { headers: { 'Sec-WebSocket-Protocol': 'vite-hmr' } },
+		});
+		harness.deliverPageEvent('Network.webSocketClosed', { requestId: 'ws1', timestamp: 6 });
+
+		expect(activity).toEqual([
+			expect.objectContaining({
+				phase: 'started',
+				url: 'ws://app.test/?token=abc',
+				resourceType: 'WebSocket',
+				protocol: 'vite-hmr',
+			}),
+			expect.objectContaining({ phase: 'finished', requestId: 'ws1', at: 1_700_000_001_000 }),
+		]);
+	});
+
+	test('navigations say whether a new document loaded or the URL changed in place', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+		const navigations: Array<[string, string]> = [];
+		page.onNavigated((url, kind) => navigations.push([url, kind]));
+
+		harness.deliverPageEvent('Page.frameNavigated', { frame: { url: 'http://app.test/' } });
+		harness.deliverPageEvent('Page.navigatedWithinDocument', {
+			frameId: 'target-1',
+			url: 'http://app.test/#step-2',
+		});
+
+		expect(navigations).toEqual([
+			['http://app.test/', 'document'],
+			['http://app.test/#step-2', 'same-document'],
+		]);
+	});
+
+	test('an input verb reports when its dispatch started, after the probe resolved', async () => {
+		const harness = createStalledDispatchHarness();
+		const page = await openHarnessPage(harness);
+
+		const before = Date.now();
+		const clickDone = page.click('#counter', 1000);
+		await harness.nextSend((message) => message.method === 'Input.dispatchMouseEvent');
+		harness.releaseStalledDispatches();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		harness.releaseStalledDispatches();
+		const { dispatchedAt } = await clickDone;
+
+		expect(dispatchedAt).toBeGreaterThanOrEqual(before);
+		expect(dispatchedAt).toBeLessThanOrEqual(Date.now());
+	});
+});
 
 describe('click input pipelining', () => {
 	test('release is sent without awaiting the press round trip', async () => {

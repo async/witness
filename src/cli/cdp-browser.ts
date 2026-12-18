@@ -7,6 +7,8 @@
  */
 import type {
 	BrowserNetworkRequest,
+	BrowserRequestActivity,
+	PageControl,
 	WitnessBrowserPage,
 	WitnessBrowserSession,
 } from '../browser.ts';
@@ -421,6 +423,39 @@ function resolveKey(name: string): { named: NamedKey; printable: boolean } {
 	);
 }
 
+/** Accessibility.AXNode, reduced to the fields `controls()` reads. */
+type AxNode = {
+	ignored?: boolean;
+	role?: { value?: unknown };
+	name?: { value?: unknown };
+	properties?: Array<{ name: string; value?: { value?: unknown } }>;
+	backendDOMNodeId?: number;
+};
+
+const CONTROLS_OBJECT_GROUP = 'witness-controls';
+
+/**
+ * Runs with `this` bound to one element: the shortest selector that matches
+ * only it — a unique id, or a child-index path from the nearest unique id.
+ */
+const UNIQUE_SELECTOR_FUNCTION = `function () {
+	const isUnique = (selector) => document.querySelectorAll(selector).length === 1;
+	const idSelector = (element) => element.id ? '#' + CSS.escape(element.id) : null;
+	const ownId = idSelector(this);
+	if (ownId !== null && isUnique(ownId)) { return ownId; }
+	const steps = [];
+	let element = this;
+	while (element && element.nodeType === 1 && element !== document.documentElement) {
+		const id = idSelector(element);
+		if (id !== null && isUnique(id)) { steps.unshift(id); return steps.join(' > '); }
+		const index = Array.from(element.parentElement ? element.parentElement.children : []).indexOf(element) + 1;
+		steps.unshift(element.tagName.toLowerCase() + ':nth-child(' + index + ')');
+		element = element.parentElement;
+	}
+	steps.unshift('html');
+	return steps.join(' > ');
+}`;
+
 function decodeBase64(data: string): Uint8Array {
 	const binary = atob(data);
 	const bytes = new Uint8Array(binary.length);
@@ -599,12 +634,113 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 		emitNetworkRequest(request);
 	});
 
+	const uniqueSelectorForNode = async (backendNodeId: number): Promise<string | null> => {
+		try {
+			const resolved = await pageConnection.send('DOM.resolveNode', {
+				backendNodeId,
+				objectGroup: CONTROLS_OBJECT_GROUP,
+			});
+			const objectId = (resolved.object as { objectId?: string } | undefined)?.objectId;
+			if (objectId === undefined) {
+				return null;
+			}
+			const result = await pageConnection.send('Runtime.callFunctionOn', {
+				objectId,
+				functionDeclaration: UNIQUE_SELECTOR_FUNCTION,
+				returnByValue: true,
+			});
+			const value = (result.result as CdpRemoteObject | undefined)?.value;
+			return typeof value === 'string' ? value : null;
+		} catch {
+			// The node left the DOM between the tree read and the resolve.
+			return null;
+		}
+	};
+
+	const requestActivityListeners = new Set<(activity: BrowserRequestActivity) => void>();
+	const emitRequestActivity = (activity: BrowserRequestActivity): void => {
+		for (const listener of requestActivityListeners) {
+			listener(activity);
+		}
+	};
+	// Network events carry a monotonic `timestamp`; the start events also carry
+	// `wallTime`. Their difference converts every monotonic time to epoch ms.
+	let wallClockOffsetMs: number | null = null;
+	const epochMsOf = (params: Record<string, unknown>): number | undefined => {
+		const timestamp = typeof params.timestamp === 'number' ? params.timestamp * 1000 : null;
+		if (typeof params.wallTime === 'number' && timestamp !== null) {
+			wallClockOffsetMs = params.wallTime * 1000 - timestamp;
+		}
+		if (timestamp === null || wallClockOffsetMs === null) {
+			return undefined;
+		}
+		return timestamp + wallClockOffsetMs;
+	};
+	pageConnection.on('Network.requestWillBeSent', (params) => {
+		const request = params.request as { url?: string; method?: string } | undefined;
+		const at = epochMsOf(params);
+		emitRequestActivity({
+			phase: 'started',
+			requestId: params.requestId as string,
+			url: request?.url ?? '',
+			method: request?.method ?? 'GET',
+			resourceType: (params.type as string | undefined) ?? null,
+			...(at === undefined ? {} : { at }),
+		});
+	});
+	const emitRequestFinished = (params: Record<string, unknown>): void => {
+		const at = epochMsOf(params);
+		emitRequestActivity({
+			phase: 'finished',
+			requestId: params.requestId as string,
+			url: '',
+			method: '',
+			resourceType: null,
+			...(at === undefined ? {} : { at }),
+		});
+	};
+	pageConnection.on('Network.loadingFinished', emitRequestFinished);
+	pageConnection.on('Network.loadingFailed', emitRequestFinished);
+	const webSocketUrls = new Map<string, string>();
+	pageConnection.on('Network.webSocketCreated', (params) => {
+		webSocketUrls.set(params.requestId as string, (params.url as string | undefined) ?? '');
+	});
+	pageConnection.on('Network.webSocketWillSendHandshakeRequest', (params) => {
+		const requestId = params.requestId as string;
+		const headers = (params.request as { headers?: Record<string, string> } | undefined)
+			?.headers;
+		const protocolHeader = Object.entries(headers ?? {}).find(
+			([name]) => name.toLowerCase() === 'sec-websocket-protocol',
+		);
+		const at = epochMsOf(params);
+		emitRequestActivity({
+			phase: 'started',
+			requestId,
+			url: webSocketUrls.get(requestId) ?? '',
+			method: 'GET',
+			resourceType: 'WebSocket',
+			...(protocolHeader === undefined ? {} : { protocol: protocolHeader[1] }),
+			...(at === undefined ? {} : { at }),
+		});
+	});
+	pageConnection.on('Network.webSocketClosed', (params) => {
+		webSocketUrls.delete(params.requestId as string);
+		emitRequestFinished(params);
+	});
+
 	return {
 		goto: (url) =>
 			navigateAndAwaitLoad(`goto ${url}`, () =>
 				pageConnection.send('Page.navigate', { url }),
 			),
-		reload: () => navigateAndAwaitLoad('reload', () => pageConnection.send('Page.reload')),
+		reload: async () => {
+			const dispatchedAt = Date.now();
+			await navigateAndAwaitLoad('reload', () => pageConnection.send('Page.reload'));
+			return { dispatchedAt };
+		},
+		addInitScript: async (source) => {
+			await pageConnection.send('Page.addScriptToEvaluateOnNewDocument', { source });
+		},
 		content: async () => {
 			const parts = await evaluateExpression(PAGE_CONTENT_EXPRESSION);
 			return composePageContent(parts as { doctype: string | null; html: string });
@@ -639,6 +775,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			})) as { x: number; y: number };
+			const dispatchedAt = Date.now();
 			const mouseEvent = {
 				x: clickPoint.x,
 				y: clickPoint.y,
@@ -657,6 +794,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				type: 'mouseReleased',
 			});
 			await Promise.all([pressed, released]);
+			return { dispatchedAt };
 		},
 		type: async (selector, text, options, timeoutMs) => {
 			const target = (await waitForInPagePredicate({
@@ -670,6 +808,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			})) as { password?: boolean };
+			const dispatchedAt = Date.now();
 			if (options.keyEvents) {
 				// Every character's down/up pair is pipelined on the session
 				// socket: CDP handles a session's commands in arrival order, so
@@ -700,7 +839,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				// One editing operation: fires beforeinput/input but no key events.
 				await pageConnection.send('Input.insertText', { text });
 			}
-			return { passwordField: target.password === true };
+			return { passwordField: target.password === true, dispatchedAt };
 		},
 		hover: async (selector, modifiers, timeoutMs) => {
 			const hoverPoint = (await waitForInPagePredicate({
@@ -711,6 +850,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			})) as { x: number; y: number };
+			const dispatchedAt = Date.now();
 			await pageConnection.send('Input.dispatchMouseEvent', {
 				type: 'mouseMoved',
 				x: hoverPoint.x,
@@ -719,6 +859,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				buttons: 0,
 				modifiers,
 			});
+			return { dispatchedAt };
 		},
 		press: async (selector, key, modifiers, timeoutMs) => {
 			const { named, printable } = resolveKey(key);
@@ -733,6 +874,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			});
+			const dispatchedAt = Date.now();
 			const activeModifiers = MODIFIER_KEYS.filter((entry) => (modifiers & entry.bit) !== 0);
 			// Ctrl/Meta chords must never carry text, or Chrome inserts the
 			// character in addition to firing the shortcut.
@@ -779,6 +921,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				);
 			}
 			await Promise.all(frames);
+			return { dispatchedAt };
 		},
 		drag: async (from, to, steps, timeoutMs) => {
 			const start = (await waitForInPagePredicate({
@@ -805,6 +948,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 			// One pipelined pointer sequence. Intermediate moves are mandatory:
 			// drag libraries track only after movement past a threshold, so a
 			// bare press/release pair silently does nothing.
+			const dispatchedAt = Date.now();
 			const moveCount = Math.max(1, steps);
 			const frames: Array<Promise<unknown>> = [
 				pageConnection.send('Input.dispatchMouseEvent', {
@@ -845,6 +989,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				}),
 			);
 			await Promise.all(frames);
+			return { dispatchedAt };
 		},
 		scroll: async (target, deltaX, deltaY, gesture, timeoutMs) => {
 			const point = (await waitForInPagePredicate({
@@ -855,6 +1000,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			})) as { x: number; y: number; before: number };
+			const dispatchedAt = Date.now();
 			if (gesture) {
 				// A real compositor gesture with momentum; the command resolves
 				// only when the gesture completes. Spec sign is "positive to
@@ -884,6 +1030,39 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 				evaluateExpression,
 				onExecutionContextGone: subscribeExecutionContextGone,
 			});
+			return { dispatchedAt };
+		},
+		controls: async (roles) => {
+			const tree = await pageConnection.send('Accessibility.getFullAXTree');
+			const wanted = new Set(roles);
+			const matches = ((tree.nodes as AxNode[] | undefined) ?? []).filter(
+				(node) =>
+					node.ignored !== true &&
+					node.backendDOMNodeId !== undefined &&
+					wanted.has(String(node.role?.value ?? '')),
+			);
+			const controls = await Promise.all(
+				matches.map(async (node): Promise<PageControl | null> => {
+					const selector = await uniqueSelectorForNode(node.backendDOMNodeId!);
+					if (selector === null) {
+						return null;
+					}
+					const disabled = (node.properties ?? []).some(
+						(property) =>
+							property.name === 'disabled' && property.value?.value === true,
+					);
+					return {
+						role: String(node.role?.value ?? ''),
+						name: String(node.name?.value ?? ''),
+						selector,
+						disabled,
+					};
+				}),
+			);
+			await pageConnection
+				.send('Runtime.releaseObjectGroup', { objectGroup: CONTROLS_OBJECT_GROUP })
+				.catch(() => undefined);
+			return controls.filter((control): control is PageControl => control !== null);
 		},
 		onConsoleMessage: (listener) => {
 			pageConnection.on('Runtime.consoleAPICalled', (params) => {
@@ -923,6 +1102,9 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 		onNetworkRequest: (listener) => {
 			networkRequestListeners.add(listener);
 		},
+		onRequestActivity: (listener) => {
+			requestActivityListeners.add(listener);
+		},
 		emulateNetwork: async (conditions) => {
 			await pageConnection.send('Network.emulateNetworkConditions', {
 				offline: conditions.offline ?? false,
@@ -944,7 +1126,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 			pageConnection.on('Page.frameNavigated', (params) => {
 				const frame = params.frame as { parentId?: string; url?: string } | undefined;
 				if (frame?.parentId === undefined && frame?.url !== undefined) {
-					listener(frame.url);
+					listener(frame.url, 'document');
 				}
 			});
 			// Same-document navigations (history.pushState, hash changes) are
@@ -952,7 +1134,7 @@ async function createCdpPage(wiring: CdpPageWiring): Promise<WitnessBrowserPage>
 			pageConnection.on('Page.navigatedWithinDocument', (params) => {
 				const frameId = params.frameId as string | undefined;
 				if (frameId === mainFrameId) {
-					listener((params.url as string | undefined) ?? '');
+					listener((params.url as string | undefined) ?? '', 'same-document');
 				}
 			});
 		},

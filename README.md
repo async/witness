@@ -52,6 +52,10 @@ Vite's own terms: what payload Vite sent, whether the server restarted, what the
 
 - A route renders with every asset loaded and a clean console
 - A user-made UI state — clicked, typed, hovered, key-pressed, dragged, or scrolled into — survives an edit, with every interaction recorded as receipt evidence
+- A press behaves the way an impatient person needs it to: no full reload, at most the requests you expect (duplicates flagged), no layout shift outside the button, a paint and a settled page within budget
+- Nothing leaks: event streams and websockets still open after ten navigations are counted
+- State survives a refresh: `expect.page.text(page, '#status', 'saved', { afterReload: true })`
+- Every button on a page gets pressed: `page.controls({ role: 'button' })` lists them from the accessibility tree
 - An edit hot-updated, full-reloaded, or silently did nothing — per environment
 - A server-only edit left the browser alone
 - A config edit restarted the server with the new plugin active
